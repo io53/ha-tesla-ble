@@ -179,6 +179,9 @@ for changes** option. Force refresh and controls still work while paused.
 Pausing does not freeze availability: live readings still expire when status
 gets stale.
 
+The **Location** tracker updates on arrival and departure. Unchanged Bluetooth
+advertisements and idle timer ticks do not add duplicate entries to Recorder.
+
 ### Useful limitations
 
 - Seat controls require climate/preconditioning or Climate Keeper to be on;

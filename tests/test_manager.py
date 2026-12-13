@@ -799,6 +799,39 @@ async def test_telemetry_collects_while_sensor_disabled(hass, sim, monkeypatch, 
     assert state_of(hass, "sensor", f"{VIN}_sensor_battery_level") == "51"
 
 
+async def test_presence_tracker_only_records_transitions(hass, sim, monkeypatch, hass_storage):
+    """Idle manager ticks must not create duplicate state changes for Recorder."""
+    from homeassistant.components import bluetooth
+    from homeassistant.core import callback
+    from homeassistant.helpers.event import async_track_state_change_event
+
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    tracker = er.async_get(hass).async_get_entity_id("device_tracker", DOMAIN, f"{VIN}_tracker")
+    assert hass.states.get(tracker).state == "home"
+    changes = []
+
+    @callback
+    def track_change(event):
+        changes.append(event.data["new_state"].state)
+
+    unsubscribe = async_track_state_change_event(hass, tracker, track_change)
+    try:
+        for _ in range(3):
+            await manager._async_tick(None)
+        with monkeypatch.context() as patches:
+            patches.setattr(bluetooth, "async_last_service_info", lambda *args, **kwargs: None)
+            for _ in range(3):
+                await manager._async_tick(None)
+        for _ in range(3):
+            await manager._async_tick(None)
+        await hass.async_block_till_done()
+        assert changes == ["not_home", "home"]
+    finally:
+        unsubscribe()
+
+
 async def test_presence_tracker_follows_reachability(hass, sim, monkeypatch, hass_storage):
     """Departure mid-frame cancels the control; return refreshes without replay."""
     entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)

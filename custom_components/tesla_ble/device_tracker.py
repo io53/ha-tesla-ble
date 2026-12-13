@@ -38,6 +38,11 @@ class TeslaPresenceTracker(TeslaBLEEntity, TrackerEntity):
         super().__init__(manager, "tracker", None)
 
     @property
+    def force_update(self) -> bool:
+        """Let HA suppress unchanged states on the manager's half-second ticks."""
+        return False
+
+    @property
     def in_zones(self) -> list[str] | None:
         """Report the home zone while reachable, no zones otherwise."""
         return ["zone.home"] if self.manager.reachable else []
