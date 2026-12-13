@@ -33,7 +33,7 @@ class TeslaVehicleButton(TeslaBLEEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self.manager.reachable and not self.manager._key_rejected
+        return super().available and self.manager.reachable and not self.manager.requires_reauth
 
 
 class TeslaWakeButton(TeslaVehicleButton):

@@ -1862,6 +1862,43 @@ async def test_repair_deleted_vehicle_key_preserves_credentials_and_energy(hass,
     assert manager.energy_total == 12.5 and manager.ac_energy_total == 1.25
 
 
+@pytest.mark.parametrize("during_pairing", [False, True])
+async def test_aborting_reauth_preserves_rejection(hass, sim, monkeypatch, hass_storage, during_pairing):
+    """Cancelling either progress phase must restore normal rejection handling."""
+    from custom_components.tesla_ble import config_flow
+
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    manager._on_key_not_paired()
+    await hass.async_block_till_done()
+    flow = hass.config_entries.flow
+    flow_id = next(
+        item["flow_id"] for item in flow.async_progress() if item["context"].get("entry_id") == entry.entry_id
+    )
+    if during_pairing:
+        monkeypatch.setattr(config_flow, "PAIRING_PROBE_TIMEOUT", 0)
+    await flow.async_configure(flow_id)
+    result = await flow.async_configure(flow_id, {})
+    assert result["step_id"] == "reauth_pair"
+    async with asyncio.timeout(2):
+        while not manager._repairing or (during_pairing and not manager._pairing_pending):
+            await asyncio.sleep(0)
+    assert manager._store.load("key_rejected") == b"1"
+    with pytest.raises(HomeAssistantError, match="Reauthenticate"):
+        await manager.async_wake()
+    if during_pairing:
+        manager._on_key_not_paired()
+    flow.async_abort(flow_id)
+    await hass.async_block_till_done()
+    assert not manager._repairing
+    assert manager._key_rejected and not manager.paired
+    assert not manager._pairing_pending and not manager.pairing_command_pending
+    assert manager._store.load("key_rejected") == b"1"
+    with pytest.raises(HomeAssistantError, match="Reauthenticate"):
+        await manager.async_wake()
+
+
 async def test_reauth_finds_existing_key_without_new_pairing_request(hass, sim, monkeypatch, hass_storage):
     """The car already accepts the key, so no whitelist request or key-card tap is needed."""
     entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
@@ -1900,6 +1937,7 @@ async def test_reauth_finds_existing_key_without_new_pairing_request(hass, sim, 
     result = await hass.config_entries.flow.async_configure(flow_id)
     assert result["type"] == "abort" and result["reason"] == "reauth_successful"
     assert pair_requests == 0
+    assert manager._store.load("key_rejected") is None
     assert manager._store.load("paired_key") == manager._key_id()
     assert state_of(hass, "binary_sensor", f"{VIN}_binary_pairing_required") == "off"
 

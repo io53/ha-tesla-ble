@@ -498,6 +498,8 @@ class TeslaBLEManager:
         )
         if self.paired != confirmed:
             self.paired = confirmed
+            if confirmed:
+                self._store.remove("key_rejected")
             if confirmed and self._pairing_pending:
                 self._async_notify_paired()
             if confirmed and (self.last_command or "").startswith("Pair: failed"):
@@ -529,7 +531,8 @@ class TeslaBLEManager:
         self._repairing = True
         self._repair_rejection_seen = False
         self._key_rejected = False
-        self._store.remove("key_rejected")
+        # Keep the durable rejection until the vehicle confirms the key. A
+        # cancelled repair or a restart during the probe must not erase it.
         # Pairing must be re-proven by a real session, not a cached marker.
         self.paired = False
         self._store.remove("paired_key")
@@ -538,12 +541,14 @@ class TeslaBLEManager:
         self._notify()
 
     def end_repair(self) -> None:
-        """Stop repairing; a rejection the car still reports stays in effect."""
+        """Stop pending enrollment retries and restore any unconfirmed rejection."""
         self._repairing = False
-        if self._repair_rejection_seen and not self.paired:
-            self._repair_rejection_seen = False
+        if self._pairing_pending and not self.paired:
+            self._transport.abort()
+        if not self.paired and (self._repair_rejection_seen or self._store.load("key_rejected") == b"1"):
             self._on_key_not_paired()
         self._repair_rejection_seen = False
+        self._notify()
 
     def _on_key_not_paired(self) -> None:
         if self._stopped:
@@ -807,6 +812,11 @@ class TeslaBLEManager:
         """Whether the vehicle is currently within Bluetooth range."""
         return self.state_fresh("vehicle_status") or self.rssi is not None
 
+    @property
+    def requires_reauth(self) -> bool:
+        """Keep vehicle controls gated until reauthentication has finished."""
+        return self._key_rejected or self._repairing
+
     def _update_rssi(self) -> None:
         from homeassistant.components import bluetooth
 
@@ -1003,8 +1013,6 @@ class TeslaBLEManager:
         required_access: Literal["vehicle", "charging", "wake"] = "vehicle",
     ) -> None:
         """Check access before connecting; unclassified actions require vehicle controls."""
-        if self._key_rejected:
-            raise HomeAssistantError("Pairing required. Reauthenticate Tesla BLE in Settings → Devices & services")
         allowed = {
             "vehicle": self.can_control_vehicle,
             "charging": self.can_control_charging,
@@ -1016,6 +1024,8 @@ class TeslaBLEManager:
                 "Pair a new key with Vehicle controls to use this action."
             )
         async with self._work():
+            if self.requires_reauth:
+                raise HomeAssistantError("Pairing required. Reauthenticate Tesla BLE in Settings → Devices & services")
             await self._async_ensure_connected()
             self._last_activity = time.monotonic()
             self.last_command = f"{name}: pending"
@@ -1058,6 +1068,8 @@ class TeslaBLEManager:
             self._last_activity = time.monotonic()
             self.last_command = "Pair: waiting for key card tap"
             self._pairing_pending = True
+            # Only a new rejection counts against the key-card attempt.
+            self._repair_rejection_seen = False
             self._async_notify_pairing(
                 f"Tap a key card on the console of {self.device_name}, confirm the key on "
                 "the touchscreen, and remove the card. Keep the car awake and nearby; the "
@@ -1068,9 +1080,9 @@ class TeslaBLEManager:
             await self._transport.async_flush()
 
     async def async_force_update(self) -> None:
-        if self._key_rejected:
-            raise HomeAssistantError("Pairing required. Reauthenticate Tesla BLE in Settings → Devices & services")
         async with self._work():
+            if self.requires_reauth:
+                raise HomeAssistantError("Pairing required. Reauthenticate Tesla BLE in Settings → Devices & services")
             await self._async_ensure_connected()
             self._last_activity = time.monotonic()
             self._vehicle.vcsec_poll()

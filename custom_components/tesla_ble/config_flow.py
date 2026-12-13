@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import re
 import time
 from typing import Any
@@ -305,20 +304,19 @@ class TeslaBLEConfigFlow(ConfigFlow, domain=DOMAIN):
         if manager is None:
             return False
         manager.begin_repair()
-        # The car may already accept the existing key; verify before asking the
-        # user to tap a key card again.
-        if await self._async_wait_for_pairing(manager, PAIRING_PROBE_TIMEOUT):
+        try:
+            # The existing key may already work without another key-card tap.
+            if await self._async_wait_for_pairing(manager, PAIRING_PROBE_TIMEOUT):
+                return True
+            try:
+                await manager.async_pair()
+            except HomeAssistantError:
+                if not manager.pairing_command_pending:
+                    return False
+            return await self._async_wait_for_pairing(manager, PAIRING_CONFIRMATION_TIMEOUT)
+        finally:
+            # HA cancels the progress task when the user aborts the flow.
             manager.end_repair()
-            return True
-        with contextlib.suppress(HomeAssistantError):
-            await manager.async_pair()
-        # Start a fresh window; the whitelist request may still be retrying
-        # after the car confirmed, so polling verifies whether the key is
-        # accepted instead of trusting the car's status reply.
-        manager.begin_repair()
-        paired = await self._async_wait_for_pairing(manager, PAIRING_CONFIRMATION_TIMEOUT)
-        manager.end_repair()
-        return paired
 
     async def _async_wait_for_pairing(self, manager: Any, timeout: float) -> bool:
         """Wait for a verified session; give up early when the car rejects the key."""
