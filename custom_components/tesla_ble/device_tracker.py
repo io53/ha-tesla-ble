@@ -10,6 +10,7 @@ signal.
 from __future__ import annotations
 
 from homeassistant.components.device_tracker import SourceType, TrackerEntity
+from homeassistant.const import STATE_HOME, STATE_NOT_HOME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -46,3 +47,10 @@ class TeslaPresenceTracker(TeslaBLEEntity, TrackerEntity):
     def in_zones(self) -> list[str] | None:
         """Report the home zone while reachable, no zones otherwise."""
         return ["zone.home"] if self.manager.reachable else []
+
+    if not hasattr(TrackerEntity, "in_zones"):
+
+        @property
+        def location_name(self) -> str:
+            """Provide presence on earlier HA releases without zone lists."""
+            return STATE_HOME if self.manager.reachable else STATE_NOT_HOME
