@@ -350,7 +350,7 @@ async def test_no_pairing_issue_with_key(hass: HomeAssistant, sim, monkeypatch, 
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"{ISSUE_PAIRING_REQUIRED}_{entry.entry_id}") is None
 
 
-@pytest.mark.parametrize("role", [None, "DRIVER", "CHARGING_MANAGER", "VEHICLE_MONITOR"])
+@pytest.mark.parametrize("role", [None, "DRIVER", "CHARGING_MANAGER", "VEHICLE_MONITOR", "OWNER"])
 async def test_setup_pairs_automatically(hass: HomeAssistant, sim, monkeypatch, hass_storage, role) -> None:
     """The pairing step of onboarding hands off to a single automatic attempt."""
     from homeassistant.components import persistent_notification
@@ -379,7 +379,7 @@ async def test_setup_pairs_automatically(hass: HomeAssistant, sim, monkeypatch, 
     assert state_of(hass, "sensor", f"{VIN}_sensor_last_command") == "Pair: ok"
     assert any("key card" in message for message in notifications)
     assert any("paired" in message.lower() for message in notifications)
-    expected = getattr(tesla_ble.KeysRole, role or "DRIVER")
+    expected = getattr(tesla_ble.KeysRole, "DRIVER" if role in (None, "OWNER") else role)
     assert requested_roles == [expected]
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)

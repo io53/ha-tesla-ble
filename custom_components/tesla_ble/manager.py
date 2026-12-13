@@ -120,7 +120,8 @@ class TeslaBLEManager:
         # Entries created before role selection enrolled OWNER keys. Treat them
         # as Vehicle controls and never request OWNER again; a re-pair enrolls
         # the entry's role, so legacy entries repair with DRIVER access.
-        self.role: str = entry.data.get(CONF_ROLE, "DRIVER")
+        role = entry.data.get(CONF_ROLE, "DRIVER")
+        self.role: str = "DRIVER" if role == "OWNER" else role
         if self.role not in ROLE_LABELS:
             raise HomeAssistantError(f"Unsupported vehicle key role: {self.role}")
         self.device_name = f"Tesla {self.vin[-6:]}"
@@ -199,7 +200,7 @@ class TeslaBLEManager:
 
     @property
     def can_control_vehicle(self) -> bool:
-        return self.role in ("OWNER", "DRIVER")
+        return self.role == "DRIVER"
 
     @property
     def can_control_charging(self) -> bool:
