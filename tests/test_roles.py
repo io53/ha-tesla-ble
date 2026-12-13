@@ -213,7 +213,8 @@ async def test_denied_wake_explains_next_step(hass, sim, monkeypatch, hass_stora
     )
     entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage, role="CHARGING_MANAGER")
     wake_id = er.async_get(hass).async_get_entity_id("button", DOMAIN, f"{VIN}_button_wake")
-    await hass.services.async_call("button", "press", {"entity_id": wake_id}, blocking=True)
+    with pytest.raises(HomeAssistantError, match="Wake the car manually"):
+        await hass.services.async_call("button", "press", {"entity_id": wake_id}, blocking=True)
     message = state_of(hass, "sensor", f"{VIN}_sensor_last_command")
     assert "Wake the car manually" in message
     assert "key permissions" in message

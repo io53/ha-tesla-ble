@@ -114,6 +114,11 @@ class TeslaBleTransport:
         await self._dispose_client(client)
         _LOGGER.debug("Disconnected from %s", self._address)
 
+    def abort(self) -> None:
+        """Immediately drop queued frames and commands, even during a GATT write."""
+        if self._client is not None:
+            self._handle_disconnected(self._client)
+
     async def _dispose_client(self, client: BleakClient) -> None:
         with suppress(Exception):
             await client.stop_notify(READ_UUID)
@@ -136,8 +141,8 @@ class TeslaBleTransport:
                     await client.write_gatt_char(WRITE_UUID, chunk, response=False)
                 except Exception as err:
                     _LOGGER.debug("GATT write failed; dropping connection", exc_info=True)
-                    self._release_client(client)
-                    await self._dispose_client(client)
+                    if self._release_client(client):
+                        await self._dispose_client(client)
                     raise HomeAssistantError("Vehicle GATT write failed") from err
 
     def _handle_notification(self, _sender: object, data: bytearray) -> None:
@@ -145,7 +150,7 @@ class TeslaBleTransport:
             self._notify_callback(bytes(data))
 
     def _handle_disconnected(self, client: BleakClient) -> None:
-        """Bleak reports the link dropped, e.g. the vehicle closed it while idle."""
+        """Release a dropped or aborted link before closing the client."""
         if not self._release_client(client):
             return
         # The client still owns its D-Bus connection, and BlueZ keeps that

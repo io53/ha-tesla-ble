@@ -75,6 +75,7 @@ RSSI_MAX_AGE_SECONDS = 300
 ARRIVAL_ABSENCE_SECONDS = 300
 PROBE_WINDOW_SECONDS = 180
 REFRESH_COOLDOWN_SECONDS = 660
+COMMAND_TIMEOUT_SECONDS = 60
 
 # Infotainment data arrives on the current poll cadence; the vehicle status
 # arrives from VCSEC, and update state only refreshes on demand.
@@ -945,8 +946,12 @@ class TeslaBLEManager:
     # Commands
     # ------------------------------------------------------------------
 
-    def _make_result_callback(self, name: str) -> Callable[[tesla_ble.CommandResult], None]:
+    def _make_result_callback(
+        self, name: str, completion: asyncio.Future[str | None] | None = None
+    ) -> Callable[[tesla_ble.CommandResult], None]:
         def callback(result: tesla_ble.CommandResult) -> None:
+            if completion is not None and completion.done():
+                return
             if result.success:
                 text = f"{name}: ok"
                 if name not in ("Pair", "Regenerate Key"):
@@ -965,6 +970,10 @@ class TeslaBLEManager:
                 if result.may_have_succeeded:
                     text += "; outcome unknown"
             self.last_command = text
+            if completion is not None:
+                # The native library skips a redundant wake if already awake.
+                ok = result.success or (result.skipped and name == "Wake")
+                completion.set_result(None if ok else text)
             _LOGGER.debug("Command result: %s", text)
             if name == "Pair":
                 if result.success:
@@ -989,7 +998,7 @@ class TeslaBLEManager:
     async def async_command(
         self,
         name: str,
-        action: Callable[[Callable], None],
+        action: Callable[[Callable[[tesla_ble.CommandResult], None]], None],
         *,
         required_access: Literal["vehicle", "charging", "wake"] = "vehicle",
     ) -> None:
@@ -1011,8 +1020,28 @@ class TeslaBLEManager:
             self._last_activity = time.monotonic()
             self.last_command = f"{name}: pending"
             self._notify()
-            action(self._make_result_callback(name))
-            await self._transport.async_flush()
+            completion = self.hass.loop.create_future()
+            action(self._make_result_callback(name, completion))
+
+        # The regular tick needs the work lock to send the request and process
+        # its reply. Each caller waits for its own result, even if calls overlap.
+        try:
+            async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+                error = await asyncio.shield(completion)
+        except (TimeoutError, asyncio.CancelledError) as err:
+            if not completion.done():
+                # The native queue has no per-command cancellation. Drop it
+                # immediately, including when a stalled write holds _work_lock.
+                completion.cancel()
+                self._transport.abort()
+                reason = "timed out" if isinstance(err, TimeoutError) else "cancelled"
+                self.last_command = f"{name}: {reason}; outcome unknown"
+                self._notify()
+            if isinstance(err, TimeoutError):
+                raise HomeAssistantError(f"{name} timed out. Check the vehicle before retrying.") from err
+            raise
+        if error is not None:
+            raise HomeAssistantError(error)
 
     async def async_pair(self) -> None:
         """Send the whitelist-add request; tap a key card on the console next."""

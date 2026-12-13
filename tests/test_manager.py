@@ -199,14 +199,67 @@ async def test_lock_service_completes(hass: HomeAssistant, sim, monkeypatch, has
 
     lock_id = er.async_get(hass).async_get_entity_id("lock", DOMAIN, f"{VIN}_lock_doors")
     await hass.services.async_call("lock", "lock", {"entity_id": lock_id}, blocking=True)
-    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
-
     assert state_of(hass, "sensor", f"{VIN}_sensor_last_command") == "Lock: ok"
     assert state_of(hass, "lock", f"{VIN}_lock_doors") == "locked"
 
     manager._on_closures_state({"locked": True})
     manager._on_vehicle_status({"locked": False})
     assert state_of(hass, "lock", f"{VIN}_lock_doors") == "unlocked"
+
+
+async def test_lock_waits_for_its_own_result_and_surfaces_denial(hass, sim, monkeypatch, hass_storage):
+    """Another command completing cannot acknowledge a still-pending lock."""
+    sim.set_locked(False)
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager.paired and not manager._vehicle.pending_command_count)
+    await manager.async_set_polling(False)
+    pending = hass.loop.create_future()
+    monkeypatch.setattr(tesla_ble.Vehicle, "lock", lambda vehicle, callback: pending.set_result(callback))
+    lock_id = er.async_get(hass).async_get_entity_id("lock", DOMAIN, f"{VIN}_lock_doors")
+    task = asyncio.create_task(hass.services.async_call("lock", "lock", {"entity_id": lock_id}, blocking=True))
+    finish = await asyncio.wait_for(pending, 2)
+    assert not manager._work_lock.locked()
+    await manager.async_wake()  # Already awake, so the native library skips the request.
+    assert manager.last_command == "Wake: skipped"
+    assert not task.done()
+    finish(SimpleNamespace(success=False, skipped=False, error_message="UNAUTHORIZED", may_have_succeeded=False))
+    with pytest.raises(HomeAssistantError, match="Lock: failed .*permissions"):
+        await task
+    assert hass.states.get(lock_id).state == "unlocked"
+
+
+@pytest.mark.parametrize("reason", ["timeout", "cancel", "unload"])
+async def test_interrupted_command_cannot_execute_later(hass, sim, monkeypatch, hass_storage, reason):
+    """Stop the timer so the real native queue holds the control until interrupted."""
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    manager._tick_cancel()
+    manager._tick_cancel = None
+    await manager.async_set_polling(False)
+    await manager.async_ensure_connected()
+    if reason == "timeout":
+        monkeypatch.setattr(manager_module, "COMMAND_TIMEOUT_SECONDS", 0.02)
+    vehicle = manager._vehicle
+    command = asyncio.create_task(manager.async_lock_doors(False))
+    await asyncio.sleep(0)
+    assert vehicle.pending_command_count == 1
+    if reason == "cancel":
+        command.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await command
+    else:
+        if reason == "unload":
+            assert await hass.config_entries.async_unload(entry.entry_id)
+        with pytest.raises(HomeAssistantError, match="timed out" if reason == "timeout" else "Connection lost"):
+            await asyncio.wait_for(command, 2)
+    assert not manager.connected
+    assert vehicle.pending_command_count == 0
+    if reason != "unload":
+        assert "outcome unknown" in manager.last_command
+        await manager.async_ensure_connected()
+        await manager._async_tick(None)
+    assert not client.frames
 
 
 async def test_cable_lock_does_not_close_charge_port(hass, sim, monkeypatch, hass_storage):
@@ -224,6 +277,36 @@ async def test_cable_lock_does_not_close_charge_port(hass, sim, monkeypatch, has
     assert client.frames == frames
     assert manager.charge_state["charge_port_door_open"] is True
     assert hass.states.get(lock_id).state == "unlocked"
+
+
+async def test_cancel_during_blocked_write_drops_remaining_chunks(hass, sim, monkeypatch, hass_storage):
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    await manager.async_ensure_connected()
+    entered, release = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def blocked_write(uuid, chunk, response):
+        writes.append(chunk)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(client, "write_gatt_char", blocked_write)
+    command = asyncio.create_task(manager.async_lock_doors(False))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert manager._work_lock.locked()
+        command.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(command, 1)
+        assert not manager.connected
+        assert not manager._vehicle.pending_command_count
+    finally:
+        release.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(writes) == 1
+    assert not client.is_connected
 
 
 async def test_charging_switch_completes(hass: HomeAssistant, sim, monkeypatch, hass_storage) -> None:
@@ -869,11 +952,8 @@ async def test_presence_tracker_follows_reachability(hass, sim, monkeypatch, has
         await write(uuid, chunk, response)
 
     monkeypatch.setattr(client, "write_gatt_char", depart_mid_frame)
-    await manager.async_set_charging_amps(11)
-    for _ in range(20):
-        await manager._async_tick(None)
-        if not manager.connected:
-            break
+    with pytest.raises(HomeAssistantError, match="outcome unknown"):
+        await manager.async_set_charging_amps(11)
     assert chunks == 2 and not manager.connected
     assert manager._vehicle.pending_command_count == 0
     assert "outcome unknown" in manager.last_command

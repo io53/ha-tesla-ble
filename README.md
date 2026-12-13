@@ -118,6 +118,16 @@ Open the Tesla BLE device page to find its sensors and controls.
 | Check whether the car is nearby | **Location** or **Connection** |
 | Check a command's result | **Last command** |
 
+Vehicle controls wait for a reply. If the vehicle rejects an action, Home
+Assistant reports an error to the caller. A successful reply acknowledges the
+command. Check the refreshed state to verify the result. Pairing and manual
+data refresh run in the background.
+
+If a control is still pending 60 seconds after queuing, or the caller cancels
+it, the integration disconnects to stop further retries. This clears other
+pending requests for the same car. A command may already have reached the car,
+so check its state before retrying.
+
 The **Charge port latch** entity shows cable lock status and can unlock the
 cable. The car controls locking. Use **Charge port door** to open or close
 the door.
