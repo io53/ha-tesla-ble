@@ -282,8 +282,10 @@ python scripts/carcheck.py --vin <VIN> --pair --timeout 60
 python scripts/carcheck.py --vin <VIN> --poll --timeout 60
 ```
 
-The CLI stores its own key in `~/.tesla-ble/carcheck-<VIN>.json`; pair HA
-separately. Polling does not intentionally wake the car; use `--wake` when needed.
+The CLI requests DRIVER access when pairing and stores its own key in
+`~/.tesla-ble/carcheck-<VIN>.json`. Pair HA separately. Existing keys retain
+their permissions until removed from the vehicle. Polling does not intentionally
+wake the car. Use `--wake` when needed.
 Failed or incomplete requests return a nonzero exit code.
 
 For hardware testing, keep the car parked, have a key card ready, and observe

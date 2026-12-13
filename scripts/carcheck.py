@@ -196,8 +196,8 @@ async def run(args: argparse.Namespace) -> int:
         if args.limit is not None:
             vehicle.set_charging_limit(args.limit, command_results.append)
         if args.pair:
-            print("Pairing: tap a key card on the center console now ...")
-            vehicle.pair(tesla_ble.KeysRole.OWNER, command_results.append)
+            print("Pairing with DRIVER access. Tap a key card on the center console now ...")
+            vehicle.pair(tesla_ble.KeysRole.DRIVER, command_results.append)
         polling = args.poll or not (
             args.lock
             or args.unlock
@@ -249,7 +249,7 @@ def main() -> None:
     parser.add_argument("--wake", action="store_true", help="Wake the vehicle")
     parser.add_argument("--lock", action="store_true")
     parser.add_argument("--unlock", action="store_true")
-    parser.add_argument("--pair", action="store_true", help="Send pairing request, then tap a key card")
+    parser.add_argument("--pair", action="store_true", help="Request DRIVER access, then tap a key card")
     parser.add_argument("--charging", choices=["on", "off"])
     parser.add_argument("--amps", type=int)
     parser.add_argument("--limit", type=int)

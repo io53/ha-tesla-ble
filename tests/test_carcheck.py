@@ -30,6 +30,14 @@ async def test_pair_waits_for_result_and_timeout_fails(sim, monkeypatch, tmp_pat
     monkeypatch.setattr(carcheck, "STATE_DIR", tmp_path)
     monkeypatch.setattr(carcheck, "find_device", find)
     monkeypatch.setattr(carcheck, "BleakClient", connect)
+    requested_roles = []
+    pair = carcheck.tesla_ble.Vehicle.pair
+
+    def record_pair(vehicle, role, callback):
+        requested_roles.append(role)
+        return pair(vehicle, role, callback)
+
+    monkeypatch.setattr(carcheck.tesla_ble.Vehicle, "pair", record_pair)
     args = SimpleNamespace(
         vin=VIN,
         address=None,
@@ -47,6 +55,7 @@ async def test_pair_waits_for_result_and_timeout_fails(sim, monkeypatch, tmp_pat
         limit=None,
     )
     assert await carcheck.run(args) == expected
+    assert requested_roles == [carcheck.tesla_ble.KeysRole.DRIVER]
     assert not client.is_connected
     assert stat.S_IMODE((tmp_path / f"carcheck-{VIN}.json").stat().st_mode) == 0o600
 
