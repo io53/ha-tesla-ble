@@ -22,7 +22,7 @@ import tesla_ble
 from conftest import TEST_PRIVATE_KEY_PEM
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
@@ -207,6 +207,23 @@ async def test_lock_service_completes(hass: HomeAssistant, sim, monkeypatch, has
     manager._on_closures_state({"locked": True})
     manager._on_vehicle_status({"locked": False})
     assert state_of(hass, "lock", f"{VIN}_lock_doors") == "unlocked"
+
+
+async def test_cable_lock_does_not_close_charge_port(hass, sim, monkeypatch, hass_storage):
+    sim.set_charge_port_door_open(True)
+    sim.set_charge_port_latch(2)
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager.charge_state and not manager._vehicle.pending_command_count)
+    await manager.async_set_polling(False)
+    lock_id = er.async_get(hass).async_get_entity_id("lock", DOMAIN, f"{VIN}_lock_charge_port_latch")
+    frames = list(client.frames)
+    with pytest.raises(ServiceValidationError, match="cannot be locked manually"):
+        await hass.services.async_call("lock", "lock", {"entity_id": lock_id}, blocking=True)
+    assert not manager._vehicle.pending_command_count
+    assert client.frames == frames
+    assert manager.charge_state["charge_port_door_open"] is True
+    assert hass.states.get(lock_id).state == "unlocked"
 
 
 async def test_charging_switch_completes(hass: HomeAssistant, sim, monkeypatch, hass_storage) -> None:

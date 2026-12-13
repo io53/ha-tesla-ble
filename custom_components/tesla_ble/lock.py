@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from homeassistant.components.lock import LockEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import TeslaBLEConfigEntry
@@ -60,7 +61,7 @@ class TeslaChargePortLatchLock(TeslaBLEEntity, LockEntity):
         return None
 
     async def async_lock(self, **kwargs) -> None:
-        await self.manager.async_close_charge_port()
+        raise ServiceValidationError("The charge cable cannot be locked manually")
 
     async def async_unlock(self, **kwargs) -> None:
         await self.manager.async_unlock_charge_port()

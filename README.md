@@ -118,6 +118,10 @@ Open the Tesla BLE device page to find its sensors and controls.
 | Check whether the car is nearby | **Location** or **Connection** |
 | Check a command's result | **Last command** |
 
+The **Charge port latch** entity shows cable lock status and can unlock the
+cable. The car controls locking. Use **Charge port door** to open or close
+the door.
+
 ### Sleep and availability
 
 Automatic polling does not send wake commands. **Force refresh vehicle data**
