@@ -151,7 +151,8 @@ class TeslaBLEManager:
         self.polling = True
         self.capabilities: set[str] = set()
 
-        self._listeners: list[Callable[[], None]] = []
+        self._listeners: list[tuple[str | None, Callable[[], None]]] = []
+        self._published: dict[str, object] = {}
         self._last_activity = 0.0
         self._connect_blocked_until = 0.0
         self._work_lock = asyncio.Lock()
@@ -280,6 +281,7 @@ class TeslaBLEManager:
         self._key_rejected = self._store.load("key_rejected") == b"1"
         self._sync_pairing()
         self._update_rssi()
+        self._notify()
         self._transport.set_notify_callback(self._on_notify)
         self._tick_cancel = async_track_time_interval(self.hass, self._async_tick, TICK_INTERVAL)
         self._stop_cancel = self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_stop)
@@ -416,18 +418,50 @@ class TeslaBLEManager:
                 "range of Bluetooth, then press the Pair button on the device page."
             )
 
-    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
-        self._listeners.append(listener)
+    def async_add_listener(self, listener: Callable[[], None], group: str | None = None) -> Callable[[], None]:
+        """Subscribe to a group of readings, or to all changes."""
+        subscription = (group, listener)
+        self._listeners.append(subscription)
 
         def remove() -> None:
-            if listener in self._listeners:
-                self._listeners.remove(listener)
+            if subscription in self._listeners:
+                self._listeners.remove(subscription)
 
         return remove
 
     def _notify(self) -> None:
-        for listener in list(self._listeners):
-            listener()
+        """Publish changes, including time-based expiry while polling is paused."""
+        # Native callbacks replace each group's dictionary. Keep references so
+        # idle ticks can check freshness without rewriting every HA entity.
+        current: dict[str, object] = {
+            state: (getattr(self, state), self.state_fresh(state), self.state_available(state))
+            for state in TELEMETRY_STATES
+        }
+        # A new sample also moves the predicted finish time and AC energy,
+        # even if all the charging fields were identical.
+        current["charge_state"] = (
+            current["charge_state"],
+            self.state_observed_at.get("charge_state"),
+            self.energy_total,
+            self.ac_energy_total,
+        )
+        current.update(
+            connection=self.connected,
+            pairing_required=not self.paired,
+            polling=self.polling,
+            last_command=self.last_command,
+            ble_signal=self.rssi,
+            presence=self.reachable,
+            controls=self.reachable and not self.requires_reauth,
+            capabilities=frozenset(self.capabilities),
+        )
+        changed = {key for key, value in current.items() if self._published.get(key) != value}
+        if not changed:
+            return
+        self._published = current
+        for group, listener in list(self._listeners):
+            if group is None or group in changed:
+                listener()
 
     @property
     def available(self) -> bool:

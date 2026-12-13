@@ -932,6 +932,42 @@ async def test_presence_tracker_only_records_transitions(hass, sim, monkeypatch,
         unsubscribe()
 
 
+async def test_idle_ticks_skip_state_writes_but_preserve_expiry(hass, sim, monkeypatch, hass_storage):
+    """Unchanged reports still cost HA work even when Recorder ignores them."""
+    from homeassistant.core import callback
+    from homeassistant.helpers.event import async_track_state_report_event
+
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager.charge_state and not manager._vehicle.pending_command_count)
+    await manager.async_set_polling(False)
+    registry = er.async_get(hass)
+    entity_ids = [item.entity_id for item in er.async_entries_for_config_entry(registry, entry.entry_id)]
+    battery_id = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_battery_level")
+    reports = []
+
+    @callback
+    def report(event):
+        reports.append(event.data["entity_id"])
+
+    unsubscribe = async_track_state_report_event(hass, entity_ids, report)
+    try:
+        for _ in range(10):
+            await manager._async_tick(None)
+        assert not reports
+        manager._on_climate_state({"outside_temp_celsius": 12.0})
+        assert float(state_of(hass, "sensor", f"{VIN}_sensor_outside_temp")) == 12
+        assert battery_id not in reports
+        manager._state_received_at["charge_state"] -= 3600
+        await manager._async_tick(None)
+        assert hass.states.get(battery_id).attributes["stale"] is True
+        manager._state_received_at["vehicle_status"] -= 3600
+        await manager._async_tick(None)
+        assert hass.states.get(battery_id).state == "unavailable"
+    finally:
+        unsubscribe()
+
+
 async def test_presence_tracker_follows_reachability(hass, sim, monkeypatch, hass_storage):
     """Departure mid-frame cancels the control; return refreshes without replay."""
     entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)

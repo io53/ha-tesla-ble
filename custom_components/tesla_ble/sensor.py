@@ -444,7 +444,13 @@ class TeslaSensor(TeslaBLEEntity, SensorEntity):
     )
 
     def __init__(self, manager: TeslaBLEManager, description: TeslaSensorDescription) -> None:
-        super().__init__(manager, f"sensor_{description.key}", description.state)
+        # Energy meters remain available when live telemetry expires.
+        group = (
+            "charge_state"
+            if description.key in ("charge_energy", "charge_energy_added")
+            else description.state or description.key
+        )
+        super().__init__(manager, f"sensor_{description.key}", description.state, update_group=group)
         self.entity_description = description
         self._attr_translation_key = description.key
 

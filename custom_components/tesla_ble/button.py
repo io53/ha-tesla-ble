@@ -31,6 +31,9 @@ async def async_setup_entry(
 class TeslaVehicleButton(TeslaBLEEntity, ButtonEntity):
     """Actions need a reachable vehicle; local configuration and pairing do not."""
 
+    def __init__(self, manager: TeslaBLEManager, key: str) -> None:
+        super().__init__(manager, key, update_group="controls")
+
     @property
     def available(self) -> bool:
         return super().available and self.manager.reachable and not self.manager.requires_reauth

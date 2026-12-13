@@ -99,7 +99,7 @@ class TeslaPollingSwitch(TeslaBLEEntity, SwitchEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, manager: TeslaBLEManager) -> None:
-        super().__init__(manager, "switch_polling", None)
+        super().__init__(manager, "switch_polling", update_group="polling")
 
     @property
     def is_on(self) -> bool:

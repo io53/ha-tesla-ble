@@ -36,7 +36,7 @@ class TeslaPresenceTracker(TeslaBLEEntity, TrackerEntity):
     _attr_source_type = SourceType.BLUETOOTH_LE
 
     def __init__(self, manager: TeslaBLEManager) -> None:
-        super().__init__(manager, "tracker", None)
+        super().__init__(manager, "tracker", update_group="presence")
 
     @property
     def force_update(self) -> bool:

@@ -237,7 +237,9 @@ class TeslaBinarySensor(TeslaBLEEntity, BinarySensorEntity):
     entity_description: TeslaBinarySensorDescription
 
     def __init__(self, manager: TeslaBLEManager, description: TeslaBinarySensorDescription) -> None:
-        super().__init__(manager, f"binary_{description.key}", description.state)
+        super().__init__(
+            manager, f"binary_{description.key}", description.state, update_group=description.state or description.key
+        )
         self.entity_description = description
         self._attr_translation_key = description.key
 
