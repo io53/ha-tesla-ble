@@ -79,7 +79,9 @@ If pairing fails, enable **Pair vehicle** on the device's entity page and press
 it to retry. Add the integration separately for each vehicle.
 If you removed HA's key from the car, use **Pair vehicle** again; keep the
 integration and its existing key to preserve Energy/history.
-When the car rejects the key, **Reauthenticate** guides you through pairing again.
+When the car rejects the key, **Reauthenticate** checks whether the existing key
+still works before asking you to pair again. Even with **Polling** paused, this
+check can request vehicle status once without waking the car. Polling stays paused.
 
 ### Key access level
 
@@ -208,7 +210,9 @@ advertisements and idle timer ticks do not add duplicate entries to Recorder.
 - **Firmware** shows offered updates and their progress. The installed version
   is **Unknown** because BLE does not report it. The
   `tesla_ble.cancel_software_update` action can cancel a schedule/download,
-  not an installation already running.
+  not an installation already running. If the reported status expires or no
+  longer allows the requested action while connecting, the integration stops
+  before queuing it. Refresh vehicle data and check the update status again.
 - Some diagnostic and pairing entities are disabled by default. Enable them
   on the device's entity page when needed.
 
@@ -228,6 +232,7 @@ revokes the old key in the car; remove it from the vehicle's key list yourself.
 | --- | --- |
 | Car not discovered | Bluetooth Advertisement monitor, proxy range, active connections, and supported vehicle. Discovery requires about 30 seconds of advertising. |
 | Pairing fails | Keep the car reachable, retry **Pair vehicle**, and tap the card when prompted. Check notifications and **Last command**. |
+| Setup reports unreadable storage, a damaged key, or an invalid energy counter | Setup pauses to preserve the stored data. Restore a known good Home Assistant backup and reload the integration. Removing the entry deletes its local keys and energy history. |
 | Commands time out | Bluetooth range and free connection slots. Close competing phone/watch apps where practical; use **Wake up** to check recovery. |
 | Sleeping car's data does not refresh | Automatic polling does not wake it. Use **Force refresh vehicle data** to wake and fetch fresh data. |
 | Dependency installation fails | Check HA version, CPU/platform, internet access, and the package-install error in HA logs. |

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import HomeAssistantError
@@ -49,8 +50,24 @@ class TeslaStore(tesla_ble.StorageAdapter):
         self._dirty = True
 
     async def async_load(self) -> None:
-        data = await self._store.async_load() or {}
-        self._data = data if isinstance(data, dict) else {}
+        data = await self._store.async_load()
+        if data is None:
+            # HA also returns None after moving a broken JSON file aside.
+            # Retrying setup must not turn that into a first-time pairing.
+            if await self._store.hass.async_add_executor_job(self._has_storage_file):
+                raise HomeAssistantError("Tesla BLE storage is unreadable. Restore it from a backup")
+            data = {}
+        if not isinstance(data, dict):
+            raise HomeAssistantError("Invalid Tesla BLE storage. Restore it from a backup")
+        if "private_key" not in data and any(
+            key in data for key in ("paired_key", "key_rejected", "session_vcsec", "session_infotainment")
+        ):
+            raise HomeAssistantError("Paired Tesla BLE key is missing. Restore it from a backup")
+        self._data = data
+
+    def _has_storage_file(self) -> bool:
+        path = Path(self._store.path)
+        return path.exists() or any(path.parent.glob(f"{path.name}.corrupt.*"))
 
     async def async_flush(self) -> None:
         if not self._dirty:
@@ -65,12 +82,13 @@ class TeslaStore(tesla_ble.StorageAdapter):
         self._dirty = False
 
     def load(self, key: str) -> bytes | None:
-        value = self._data.get(key)
-        if value is None:
+        if key not in self._data:
             return None
         try:
-            return base64.b64decode(value, validate=True)
-        except ValueError, TypeError:
+            return base64.b64decode(self._data[key], validate=True)
+        except (ValueError, TypeError) as err:
+            if key in ("private_key", "energy", "energy_ac"):
+                raise HomeAssistantError(f"Could not decode Tesla BLE {key}. Restore it from a backup") from err
             _LOGGER.warning("Corrupt stored value for %s, ignoring", key)
             return None
 

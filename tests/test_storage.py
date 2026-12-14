@@ -15,6 +15,27 @@ REAL_LOAD = storage.Store._async_load
 REAL_REMOVE = storage.Store.async_remove
 
 
+async def test_quarantined_store_is_not_a_new_install(hass, tmp_path, monkeypatch):
+    """HA moves malformed JSON aside. Keep refusing to overwrite it on retries."""
+    hass.config.config_dir = str(tmp_path)
+    store = TeslaStore(hass, "damaged")
+    path = Path(store._store.path)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('{"version":1,"data":')
+    with monkeypatch.context() as patches:
+        patches.setattr(storage.Store, "_async_load", REAL_LOAD)
+        with pytest.raises(HomeAssistantError, match="Restore"):
+            await store.async_load()
+        assert not path.exists()
+        assert len(list(path.parent.glob(f"{path.name}.corrupt.*"))) == 1
+        with pytest.raises(HomeAssistantError, match="Restore"):
+            await TeslaStore(hass, "damaged").async_load()
+        path.write_text('{"version":1,"data":{"polling":"MA=="}}')
+        restored = TeslaStore(hass, "damaged")
+        await restored.async_load()
+        assert restored.load("polling") == b"0"
+
+
 async def test_credentials_are_private_atomic_and_write_failures_surface(hass, tmp_path, monkeypatch):
     with monkeypatch.context() as patches:
         patches.setattr(storage.Store, "_async_write_data", REAL_WRITE)

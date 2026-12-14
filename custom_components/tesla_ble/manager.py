@@ -164,6 +164,7 @@ class TeslaBLEManager:
         self.paired = False
         self._key_rejected = False
         self._repairing = False
+        self._repair_probe_pending = False
         self._repair_rejection_seen = False
         self._issue_id = f"{ISSUE_PAIRING_REQUIRED}_{entry.entry_id}"
         self._tick_cancel: Callable[[], None] | None = None
@@ -218,7 +219,6 @@ class TeslaBLEManager:
 
     async def async_setup(self) -> None:
         await self._store.async_load()
-        await self._store.async_flush()
         self.polling = self._store.load("polling") != b"0"
         self.capabilities = set(json.loads(self._store.load("capabilities") or b"[]"))
         saved = self._store.load("telemetry")
@@ -257,9 +257,6 @@ class TeslaBLEManager:
                 raise HomeAssistantError(
                     "Could not restore Tesla BLE energy counter; stored data was preserved"
                 ) from err
-        else:
-            self.energy_tracking_since = dt_util.utcnow().isoformat()
-            self._save_energy()
         saved_ac_energy = self._store.load("energy_ac")
         if saved_ac_energy is not None:
             try:
@@ -271,7 +268,16 @@ class TeslaBLEManager:
                 raise HomeAssistantError(
                     "Could not restore Tesla BLE AC energy counter; stored data was preserved"
                 ) from err
-        self._create_vehicle()
+        # Validate both counters and let the native library parse the key
+        # before writing anything or allowing automatic enrollment.
+        self._vehicle = tesla_ble.Vehicle(self._ble_adapter, self._store)
+        if not self._vehicle.has_private_key and self._store.load("private_key") is not None:
+            raise HomeAssistantError("Could not load Tesla BLE private key. Restore it from a backup")
+        await self._store.async_flush()
+        if saved_energy is None:
+            self.energy_tracking_since = dt_util.utcnow().isoformat()
+            self._save_energy()
+        self._configure_vehicle()
         # A reload is not evidence of activity. Start backed off, allowing only
         # the bounded initial probe until live activity is actually observed.
         self._poll_policy.update(
@@ -291,8 +297,7 @@ class TeslaBLEManager:
         if self.entry.data.get(CONF_PAIR_ON_SETUP):
             self._consume_pair_on_setup()
 
-    def _create_vehicle(self) -> None:
-        self._vehicle = tesla_ble.Vehicle(self._ble_adapter, self._store)
+    def _configure_vehicle(self) -> None:
         self._vehicle.set_vin(self.vin)
         self._vehicle.set_vehicle_status_callback(self._on_vehicle_status)
         self._vehicle.set_charge_state_callback(self._on_charge_state)
@@ -563,6 +568,7 @@ class TeslaBLEManager:
     def begin_repair(self) -> None:
         """Let the car's answers decide pairing while the user repairs the key."""
         self._repairing = True
+        self._repair_probe_pending = True
         self._repair_rejection_seen = False
         self._key_rejected = False
         # Keep the durable rejection until the vehicle confirms the key. A
@@ -577,6 +583,7 @@ class TeslaBLEManager:
     def end_repair(self) -> None:
         """Stop pending enrollment retries and restore any unconfirmed rejection."""
         self._repairing = False
+        self._repair_probe_pending = False
         if self._pairing_pending and not self.paired:
             self._transport.abort()
         if not self.paired and (self._repair_rejection_seen or self._store.load("key_rejected") == b"1"):
@@ -943,7 +950,13 @@ class TeslaBLEManager:
         return decision
 
     async def _async_handle_polls(self) -> None:
-        if not self.polling or self._key_rejected or self._vehicle.pending_command_count:
+        # A user-requested repair can check the existing key once even when
+        # automatic polling is paused. Only the no-wake status request is needed.
+        if (
+            self._key_rejected
+            or self._vehicle.pending_command_count
+            or not (self.polling or self._repair_probe_pending)
+        ):
             return
         now = time.monotonic()
         now_ms = monotonic_ms()
@@ -964,12 +977,18 @@ class TeslaBLEManager:
                 self._next_vcsec_poll = now + CONNECT_RETRY_BACKOFF.total_seconds()
                 return
 
+        # The user may have cancelled repair or paused polling while connecting.
+        if self._key_rejected or not (self.polling or self._repair_probe_pending):
+            return
         if vcsec_due or not self.state_fresh("vehicle_status"):
+            self._repair_probe_pending = False
             self._poll_attempts["vehicle_status"] = {"outcome": "pending"}
             self._vehicle.vcsec_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
             self._next_vcsec_poll = now + self.vcsec_poll_interval
-        if (infotainment_due or self._refresh_pending) and (
-            self.state_fresh("vehicle_status") and self.vehicle_status.get("asleep") is False
+        if (
+            self.polling
+            and (infotainment_due or self._refresh_pending)
+            and (self.state_fresh("vehicle_status") and self.vehicle_status.get("asleep") is False)
         ):
             self._last_poll_error = None
             self._poll_attempts.update({state: {"outcome": "pending"} for state in INFOTAINMENT_STATES})
@@ -1045,6 +1064,7 @@ class TeslaBLEManager:
         action: Callable[[Callable[[tesla_ble.CommandResult], None]], None],
         *,
         required_access: Literal["vehicle", "charging", "wake"] = "vehicle",
+        validate: Callable[[], None] | None = None,
     ) -> None:
         """Check access before connecting; unclassified actions require vehicle controls."""
         allowed = {
@@ -1057,10 +1077,15 @@ class TeslaBLEManager:
                 f"{name} is not allowed with {ROLE_LABELS[self.role]}. "
                 "Pair a new key with Vehicle controls to use this action."
             )
+        if validate is not None:
+            validate()
         async with self._work():
             if self.requires_reauth:
                 raise HomeAssistantError("Pairing required. Reauthenticate Tesla BLE in Settings → Devices & services")
             await self._async_ensure_connected()
+            # A status update can arrive while waiting for the lock or BLE.
+            if validate is not None:
+                validate()
             self._last_activity = time.monotonic()
             self.last_command = f"{name}: pending"
             self._notify()
@@ -1090,6 +1115,7 @@ class TeslaBLEManager:
     async def async_pair(self) -> None:
         """Send the whitelist-add request; tap a key card on the console next."""
         async with self._work():
+            self._repair_probe_pending = False
             if self._pairing_pending and self.pairing_command_pending:
                 raise HomeAssistantError("Pairing is already waiting for key-card approval")
             self._pairing_pending = False
@@ -1290,11 +1316,22 @@ class TeslaBLEManager:
 
     async def async_install_software_update(self) -> None:
         """Start installing a downloaded update immediately."""
-        if not self.state_fresh("software_update_state") or self.software_update_state.get("status") != 4:
-            raise HomeAssistantError("No freshly reported, ready-to-install vehicle update")
-        await self.async_command("Schedule Software Update", lambda cb: self._vehicle.schedule_software_update(0, cb))
+
+        def validate() -> None:
+            status = self.software_update_state.get("status")
+            if not self.state_fresh("software_update_state") or status != 4:
+                raise HomeAssistantError("No freshly reported, ready-to-install vehicle update")
+
+        await self.async_command(
+            "Schedule Software Update", lambda cb: self._vehicle.schedule_software_update(0, cb), validate=validate
+        )
 
     async def async_cancel_software_update(self) -> None:
-        if not self.state_fresh("software_update_state") or self.software_update_state.get("status") not in (3, 5, 6):
-            raise HomeAssistantError("No freshly reported, cancellable vehicle update")
-        await self.async_command("Cancel Software Update", lambda cb: self._vehicle.cancel_software_update(cb))
+        def validate() -> None:
+            status = self.software_update_state.get("status")
+            if not self.state_fresh("software_update_state") or status not in (3, 5, 6):
+                raise HomeAssistantError("No freshly reported, cancellable vehicle update")
+
+        await self.async_command(
+            "Cancel Software Update", lambda cb: self._vehicle.cancel_software_update(cb), validate=validate
+        )

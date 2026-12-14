@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import tesla_ble
 from conftest import TEST_PRIVATE_KEY_PEM
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -844,6 +845,36 @@ async def test_cached_telemetry_survives_reload_without_restoring_reachability(h
     sim.set_sleeping(False)
     await manager.async_force_update()
     await settle_until(hass, lambda: state_of(hass, "sensor", f"{VIN}_sensor_battery_level") == "51")
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        {"private_key": "bad!"},
+        {"private_key": base64.b64encode(b"invalid key").decode()},
+        {"private_key": None},
+        {"paired_key": "b2xk"},
+        {"energy": "bad!"},
+        {"energy_ac": "bad!"},
+        [],
+    ],
+    ids=["key-encoding", "key-content", "null-key", "missing-key", "battery-energy", "ac-energy", "invalid-store"],
+)
+async def test_corrupt_storage_stops_setup_before_writes_or_pairing(hass, hass_storage, damaged):
+    """Unreadable credentials or energy must not be mistaken for a new installation."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_VIN: VIN, CONF_ADDRESS: ADDRESS, CONF_PAIR_ON_SETUP: True}, unique_id=VIN
+    )
+    entry.add_to_hass(hass)
+    store_id = f"{DOMAIN}.{entry.entry_id}"
+    original = {"version": 1, "data": damaged.copy()}
+    hass_storage[store_id] = original
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert hass_storage[store_id] is original
+    assert hass_storage[store_id]["data"] == damaged
+    assert not hasattr(entry, "runtime_data")
 
 
 @pytest.mark.parametrize(
@@ -1761,6 +1792,35 @@ async def test_software_update_install_and_cancel(hass, sim, monkeypatch, hass_s
         await manager.async_install_software_update()
 
 
+@pytest.mark.parametrize("install", [True, False], ids=["install", "cancel"])
+@pytest.mark.parametrize("change", ["status_while_waiting", "expired_while_connecting"])
+async def test_update_rechecked_before_dispatch(hass, sim, monkeypatch, hass_storage, install, change):
+    """A check before waiting for a lock or connection cannot authorize a later command."""
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    manager._on_software_update_state({"status": 4 if install else 3})
+    command = manager.async_install_software_update if install else manager.async_cancel_software_update
+    original = manager._async_ensure_connected
+
+    async def connect():
+        await original()
+        if change == "expired_while_connecting":
+            manager._state_received_at["software_update_state"] -= 86400
+
+    monkeypatch.setattr(manager, "_async_ensure_connected", connect)
+    async with manager._work():
+        task = asyncio.create_task(command())
+        await asyncio.sleep(0)
+        assert not task.done()
+        if change == "status_while_waiting":
+            manager._on_software_update_state({"status": 1})
+    with pytest.raises(HomeAssistantError, match="freshly reported"):
+        await asyncio.wait_for(task, 2)
+    assert not manager._vehicle.pending_command_count and not client.frames
+    assert manager.last_command is None
+
+
 async def test_polling_switch_pauses_and_persists(hass, sim, monkeypatch, hass_storage):
     """The polling switch pauses polling, keeps values and survives a reload."""
     entry, _client = await setup_entry(hass, sim, monkeypatch, hass_storage)
@@ -1935,7 +1995,10 @@ async def test_aborting_reauth_preserves_rejection(hass, sim, monkeypatch, hass_
         await manager.async_wake()
 
 
-async def test_reauth_finds_existing_key_without_new_pairing_request(hass, sim, monkeypatch, hass_storage):
+@pytest.mark.parametrize(("paused", "sleeping"), [(False, False), (True, False), (True, True)])
+async def test_reauth_finds_existing_key_without_new_pairing_request(
+    hass, sim, monkeypatch, hass_storage, paused, sleeping
+):
     """The car already accepts the key, so no whitelist request or key-card tap is needed."""
     entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
     manager = entry.runtime_data
@@ -1946,7 +2009,7 @@ async def test_reauth_finds_existing_key_without_new_pairing_request(hass, sim, 
     await manager._async_disconnect()
     manager.polling = True
     await settle_until(hass, lambda: manager._key_rejected and manager._vehicle.pending_command_count == 0)
-    manager.polling = False
+    await manager.async_set_polling(False)
     flows = [
         flow for flow in hass.config_entries.flow.async_progress() if flow["context"].get("entry_id") == entry.entry_id
     ]
@@ -1964,15 +2027,25 @@ async def test_reauth_finds_existing_key_without_new_pairing_request(hass, sim, 
 
     monkeypatch.setattr(manager, "async_pair", pair_still_pending)
     sim.set_paired(True)
+    sim.set_sleeping(sleeping)
+    if not paused:
+        await manager.async_set_polling(True)
+    previous_charge = manager.state_observed_at.get("charge_state")
     result = await hass.config_entries.flow.async_configure(flow_id, {})
     assert result["step_id"] == "reauth_pair"
-    manager.polling = True
-    manager._next_vcsec_poll = 0.0
     await settle_until(hass, lambda: manager.paired, max_ticks=400)
     await asyncio.sleep(0.2)
     result = await hass.config_entries.flow.async_configure(flow_id)
     assert result["type"] == "abort" and result["reason"] == "reauth_successful"
     assert pair_requests == 0
+    if paused:
+        await settle_until(hass, lambda: not manager._vehicle.pending_command_count)
+        assert manager.vehicle_status["asleep"] is sleeping
+        manager._next_vcsec_poll = 0.0
+        await manager._async_tick(None)
+        assert not manager._vehicle.pending_command_count
+        assert not manager.polling and manager._store.load("polling") == b"0"
+        assert manager.state_observed_at.get("charge_state") == previous_charge
     assert manager._store.load("key_rejected") is None
     assert manager._store.load("paired_key") == manager._key_id()
     assert state_of(hass, "binary_sensor", f"{VIN}_binary_pairing_required") == "off"
