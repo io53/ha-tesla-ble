@@ -110,6 +110,18 @@ def charger_power_w(state: dict[str, Any]) -> float | None:
     return reported * 1000 if isinstance(reported, (int, float)) and math.isfinite(reported) and reported >= 0 else None
 
 
+def charge_current_setting(state: dict[str, Any]) -> int | None:
+    """Return the charge current the car applies where it is now.
+
+    The car remembers a charge current per charging location and reports the
+    one in force as charge_current_request; charging_amps is the last value
+    set by command, wherever that was. Fall back to it when the car does not
+    report a request.
+    """
+    request = state.get("charge_current_request")
+    return request if request is not None else state.get("charging_amps")
+
+
 class TeslaBLEManager:
     """Drives the C++ Vehicle state machine from the HA event loop."""
 

@@ -33,7 +33,7 @@ import tesla_ble
 
 from .const import ROLE_LABELS, TeslaBLEConfigEntry
 from .entity import TeslaBLEEntity, async_add_supported_entities
-from .manager import TeslaBLEManager, charger_power_w
+from .manager import TeslaBLEManager, charge_current_setting, charger_power_w
 
 CHARGING_STATE_OPTIONS = [
     "Unknown",
@@ -400,7 +400,7 @@ async def async_setup_entry(
                 ),
                 TeslaSensorDescription(
                     key="charging_amps",
-                    value_fn=lambda m: m.charge_state.get("charging_amps"),
+                    value_fn=lambda m: charge_current_setting(m.charge_state),
                     device_class=SensorDeviceClass.CURRENT,
                     native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
                 ),

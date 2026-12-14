@@ -1074,6 +1074,23 @@ async def test_number_limits_follow_vehicle(hass, sim, monkeypatch, hass_storage
     assert amps.attributes["max"] == 16
 
 
+async def test_charging_amps_follow_location_setting(hass, sim, monkeypatch, hass_storage):
+    """The car's per-location request wins over the last commanded amps."""
+    entry, _client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: bool(manager.charge_state))
+
+    # Plugged in where the car remembers 10 A, after 16 A was set elsewhere.
+    manager.charge_state = {**manager.charge_state, "charging_amps": 16, "charge_current_request": 10}
+    manager._notify()
+    assert hass.states.get("number.tesla_789abc_charging_amps").state == "10"
+
+    # Without a reported request, the commanded value is all there is.
+    manager.charge_state = {k: v for k, v in manager.charge_state.items() if k != "charge_current_request"}
+    manager._notify()
+    assert hass.states.get("number.tesla_789abc_charging_amps").state == "16"
+
+
 async def test_fleet_style_entities_and_attributes(hass, sim, monkeypatch, hass_storage):
     """Aggregate sensors and grouped attributes mirror the fleet integration."""
     sim.set_charger_voltage(230)

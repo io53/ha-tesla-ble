@@ -3,7 +3,8 @@
 Both ranges come from the vehicle itself (charge_limit_soc_min/max and
 charge_current_request_max), matching how the native Tesla integrations
 expose them; the constants below only cover the moment before the first
-telemetry arrives.
+telemetry arrives. The amps value follows the car's per-location setting
+(see charge_current_setting).
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import TeslaBLEConfigEntry
 from .entity import TeslaBLEEntity
-from .manager import TeslaBLEManager
+from .manager import TeslaBLEManager, charge_current_setting
 
 DEFAULT_CHARGE_LIMIT_MIN = 50
 DEFAULT_CHARGE_LIMIT_MAX = 100
@@ -78,7 +79,7 @@ class TeslaChargingAmpsNumber(TeslaBLEEntity, NumberEntity):
 
     @property
     def native_value(self) -> float | None:
-        return self.manager.charge_state.get("charging_amps")
+        return charge_current_setting(self.manager.charge_state)
 
     @property
     def native_max_value(self) -> float:
