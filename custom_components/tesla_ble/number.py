@@ -9,6 +9,9 @@ telemetry arrives. The amps value follows the car's per-location setting
 
 from __future__ import annotations
 
+import logging
+import math
+
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.const import PERCENTAGE, UnitOfElectricCurrent
 from homeassistant.core import HomeAssistant
@@ -17,6 +20,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import TeslaBLEConfigEntry
 from .entity import TeslaBLEEntity
 from .manager import TeslaBLEManager, charge_current_setting
+
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CHARGE_LIMIT_MIN = 50
 DEFAULT_CHARGE_LIMIT_MAX = 100
@@ -87,4 +92,9 @@ class TeslaChargingAmpsNumber(TeslaBLEEntity, NumberEntity):
         return value if value is not None else DEFAULT_CHARGING_AMPS_MAX
 
     async def async_set_native_value(self, value: float) -> None:
-        await self.manager.async_set_charging_amps(int(value))
+        # A computed whole-amp setpoint can arrive just below the step (9.999999999999998).
+        # Preserve the existing downward rounding for genuinely fractional limits.
+        nearest = round(value)
+        amps = nearest if math.isclose(value, nearest, abs_tol=1e-6) else int(value)
+        _LOGGER.debug("Charging current requested by Home Assistant: %r A, sending %d A", value, amps)
+        await self.manager.async_set_charging_amps(amps)

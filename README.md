@@ -200,6 +200,12 @@ advertisements and idle timer ticks do not add duplicate entries to Recorder.
 
 ### Useful limitations
 
+- **Charging amps** shows the car's current setting for this location, falling
+  back to its last commanded value if the location setting is missing.
+  **Requested current** shows the location setting alone. **Current** is the
+  measured draw, which can read 9 A with a 10 A setting. If the setting itself
+  differs, compare these readings after a refresh with the amperage sent in
+  the integration's debug log.
 - Seat controls require climate/preconditioning or Climate Keeper to be on;
   selecting seat heat/cooling does not turn climate on.
 - **Power** uses a phase-aware estimate when available, otherwise reported power.

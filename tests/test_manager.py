@@ -1074,6 +1074,22 @@ async def test_number_limits_follow_vehicle(hass, sim, monkeypatch, hass_storage
     assert amps.attributes["max"] == 16
 
 
+@pytest.mark.parametrize("value", [10, 9.999999999999998])
+async def test_set_ten_amps_with_nine_amps_drawn(hass, sim, monkeypatch, hass_storage, value):
+    """Keep the whole-amp setpoint distinct from measured current through a real command and poll."""
+    sim.set_charger_actual_current(9)
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager.charge_state and not manager._vehicle.pending_command_count)
+    await manager.async_set_polling(False)
+    entity_id = "number.tesla_789abc_charging_amps"
+    await hass.services.async_call("number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True)
+    await settle_until(hass, lambda: manager.charge_state.get("charging_amps") != 16)
+    assert manager.charge_state["charging_amps"] == 10
+    assert hass.states.get(entity_id).state == "10"
+    assert state_of(hass, "sensor", f"{VIN}_sensor_charger_actual_current") == "9"
+
+
 async def test_charging_amps_follow_location_setting(hass, sim, monkeypatch, hass_storage):
     """The car's per-location request wins over the last commanded amps."""
     entry, _client = await setup_entry(hass, sim, monkeypatch, hass_storage)
