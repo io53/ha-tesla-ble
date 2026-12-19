@@ -310,6 +310,37 @@ async def test_cancel_during_blocked_write_drops_remaining_chunks(hass, sim, mon
     assert not client.is_connected
 
 
+async def test_timed_out_write_releases_manager(hass, sim, monkeypatch, hass_storage):
+    """Simulate a proxy that never returns from the first GATT write."""
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    await manager.async_ensure_connected()
+    manager._tick_cancel()
+    manager._tick_cancel = None
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled_write(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(client, "write_gatt_char", stalled_write)
+    monkeypatch.setattr(manager_module, "COMMAND_TIMEOUT_SECONDS", 0.2)
+    command = asyncio.create_task(manager.async_lock_doors(True))
+    await asyncio.sleep(0)
+    tick = asyncio.create_task(manager._async_tick(None))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        with pytest.raises(HomeAssistantError):
+            await asyncio.wait_for(command, 1)
+        # Later calls need to be able to acquire the lock, independent of the
+        # defunct client's write. Check before unblocking the old client.
+        await asyncio.wait_for(manager.async_ensure_connected(), 1)
+    finally:
+        release.set()
+        await asyncio.gather(tick, command, return_exceptions=True)
+
+
 async def test_charging_switch_completes(hass: HomeAssistant, sim, monkeypatch, hass_storage) -> None:
     sim.set_charging_state(tesla_ble.charging_state_tag("Disconnected"))
     entry, _client = await setup_entry(hass, sim, monkeypatch, hass_storage)

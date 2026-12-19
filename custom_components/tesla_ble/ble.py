@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 CONNECT_ATTEMPTS = 3
+GATT_WRITE_TIMEOUT_SECONDS = 10
+GATT_CLEANUP_TIMEOUT_SECONDS = 5
 
 
 class TeslaBleTransport:
@@ -53,6 +55,7 @@ class TeslaBleTransport:
         self._write_queue: deque[bytes] = deque()
         self._notify_callback: Callable[[bytes], None] | None = None
         self._write_lock = asyncio.Lock()
+        self._write_timeout: asyncio.Timeout | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -108,7 +111,7 @@ class TeslaBleTransport:
 
     async def disconnect(self) -> None:
         client, self._client = self._client, None
-        self._write_queue.clear()
+        self._discard_writes()
         if client is None:
             return
         await self._dispose_client(client)
@@ -121,9 +124,18 @@ class TeslaBleTransport:
 
     async def _dispose_client(self, client: BleakClient) -> None:
         with suppress(Exception):
-            await client.stop_notify(READ_UUID)
+            async with asyncio.timeout(GATT_CLEANUP_TIMEOUT_SECONDS):
+                await client.stop_notify(READ_UUID)
         with suppress(Exception):
-            await client.disconnect()
+            async with asyncio.timeout(GATT_CLEANUP_TIMEOUT_SECONDS):
+                await client.disconnect()
+
+    def _discard_writes(self) -> None:
+        self._write_queue.clear()
+        # A command timeout or link loss can arrive while a different task
+        # holds the manager lock in write_gatt_char. Interrupt that write now.
+        if self._write_timeout is not None and not self._write_timeout.expired():
+            self._write_timeout.reschedule(0)
 
     def queue_write(self, data: bytes) -> None:
         for offset in range(0, len(data), WRITE_CHUNK_SIZE):
@@ -138,7 +150,15 @@ class TeslaBleTransport:
             while self._write_queue and self._client is client:
                 chunk = self._write_queue.popleft()
                 try:
-                    await client.write_gatt_char(WRITE_UUID, chunk, response=False)
+                    async with asyncio.timeout(GATT_WRITE_TIMEOUT_SECONDS) as timeout:
+                        self._write_timeout = timeout
+                        try:
+                            await client.write_gatt_char(WRITE_UUID, chunk, response=False)
+                        finally:
+                            self._write_timeout = None
+                except asyncio.CancelledError:
+                    self._handle_disconnected(client)
+                    raise
                 except Exception as err:
                     _LOGGER.debug("GATT write failed; dropping connection", exc_info=True)
                     if self._release_client(client):
@@ -168,7 +188,7 @@ class TeslaBleTransport:
             return False
         _LOGGER.debug("Disconnected from %s", self._address)
         self._client = None
-        self._write_queue.clear()
+        self._discard_writes()
         self._on_disconnect()
         return True
 

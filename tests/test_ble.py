@@ -136,3 +136,61 @@ async def test_old_client_callbacks_cannot_disrupt_new_link(hass, monkeypatch):
     await link.async_flush()
     assert b"".join(new.chunks) == b"new frame"
     await link.disconnect()
+
+
+@pytest.mark.parametrize("interrupt", ["timeout", "cancel", "link_loss"])
+async def test_stalled_write_releases_transport(hass, monkeypatch, interrupt):
+    """A stalled write cannot block later sessions or leak the rest of a frame."""
+    client = Client()
+    link, disconnected = transport(hass, monkeypatch, client)
+    await link.connect()
+    entered = asyncio.Event()
+
+    async def stalled_write(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    client.write_gatt_char = stalled_write
+    if interrupt == "timeout":
+        monkeypatch.setattr(ble, "GATT_WRITE_TIMEOUT_SECONDS", 0.05)
+    link.queue_write(bytes(range(100)))
+    writer = asyncio.create_task(link.async_flush())
+    async with asyncio.timeout(1):
+        await entered.wait()
+        if interrupt == "cancel":
+            writer.cancel()
+        elif interrupt == "link_loss":
+            client.disconnected_callback(client)
+        with pytest.raises(asyncio.CancelledError if interrupt == "cancel" else HomeAssistantError):
+            await writer
+        await hass.async_block_till_done(wait_background_tasks=True)
+        disconnected.assert_called_once()
+        assert client.disconnect_count == 1
+        assert not link.is_connected
+
+        new = Client()
+
+        async def establish(*args, **kwargs):
+            new.disconnected_callback = kwargs["disconnected_callback"]
+            return new
+
+        monkeypatch.setattr(ble, "establish_connection", establish)
+        await link.connect()
+        link.queue_write(b"new")
+        await link.async_flush()
+        assert new.chunks == [b"new"]
+        await link.disconnect()
+
+
+async def test_stalled_unsubscribe_still_disconnects(hass, monkeypatch):
+    client = Client()
+    link, _ = transport(hass, monkeypatch, client)
+    await link.connect()
+
+    async def stalled_stop(uuid):
+        await asyncio.Event().wait()
+
+    client.stop_notify = stalled_stop
+    monkeypatch.setattr(ble, "GATT_CLEANUP_TIMEOUT_SECONDS", 0.05)
+    await asyncio.wait_for(link.disconnect(), 1)
+    assert client.disconnect_count == 1
