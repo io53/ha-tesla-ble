@@ -34,7 +34,7 @@ import os
 import re
 import sys
 import tempfile
-import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -154,12 +154,24 @@ async def run(args: argparse.Namespace) -> int:
     states: dict[str, Any] = {}
     command_results: list[tesla_ble.CommandResult] = []
 
-    vehicle.set_vehicle_status_callback(lambda s: states.update(vehicle_status=s))
-    vehicle.set_charge_state_callback(lambda s: states.update(charge_state=s))
-    vehicle.set_climate_state_callback(lambda s: states.update(climate_state=s))
-    vehicle.set_drive_state_callback(lambda s: states.update(drive_state=s))
-    vehicle.set_closures_state_callback(lambda s: states.update(closures_state=s))
-    vehicle.set_tire_pressure_state_callback(lambda s: states.update(tire_pressure_state=s))
+    state_callbacks = {
+        "vehicle_status": vehicle.set_vehicle_status_callback,
+        "charge_state": vehicle.set_charge_state_callback,
+        "climate_state": vehicle.set_climate_state_callback,
+        "drive_state": vehicle.set_drive_state_callback,
+        "closures_state": vehicle.set_closures_state_callback,
+        "tire_pressure_state": vehicle.set_tire_pressure_state_callback,
+    }
+    for key, register in state_callbacks.items():
+        register(partial(states.__setitem__, key))
+
+    poll_errors: list[str] = []
+
+    def on_poll_result(name: str, result: tesla_ble.CommandResult) -> None:
+        if not result.success:
+            poll_errors.append(f"{name} {result.outcome} ({result.error_message or result.terminal_reason})")
+
+    vehicle.set_poll_result_callback(on_poll_result)
 
     if args.debug:
         tesla_ble.set_log_callback(
@@ -208,24 +220,26 @@ async def run(args: argparse.Namespace) -> int:
             or args.limit is not None
         )
         if polling:
-            vehicle.vcsec_poll()
+            vehicle.vcsec_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
             vehicle.infotainment_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
 
         completed = False
-        deadline = time.monotonic() + args.timeout
         try:
-            while time.monotonic() < deadline and not disconnected.is_set():
-                vehicle.loop()
-                while adapter.queue:
-                    frame = adapter.queue.pop(0)
-                    for offset in range(0, len(frame), WRITE_CHUNK_SIZE):
-                        await client.write_gatt_char(
-                            WRITE_UUID, frame[offset : offset + WRITE_CHUNK_SIZE], response=False
-                        )
-                if vehicle.pending_command_count == 0:
-                    completed = bool(states) if polling else bool(command_results)
-                    break
-                await asyncio.sleep(0.1)
+            async with asyncio.timeout(args.timeout):
+                while not disconnected.is_set():
+                    vehicle.loop()
+                    while adapter.queue:
+                        frame = adapter.queue.pop(0)
+                        for offset in range(0, len(frame), WRITE_CHUNK_SIZE):
+                            await client.write_gatt_char(
+                                WRITE_UUID, frame[offset : offset + WRITE_CHUNK_SIZE], response=False
+                            )
+                    if vehicle.pending_command_count == 0:
+                        completed = polling or bool(command_results)
+                        break
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            pass
         finally:
             vehicle.set_connected(False)
         if not completed:
@@ -235,6 +249,15 @@ async def run(args: argparse.Namespace) -> int:
         status = "ok" if result.success else ("skipped" if result.skipped else "FAILED")
         detail = "" if result.error_message is None else f" - {result.error_message}"
         print(f"Command: {status}{detail}")
+
+    if polling:
+        for error in poll_errors:
+            print(error, file=sys.stderr)
+        missing = state_callbacks.keys() - states.keys()
+        if missing:
+            print(f"Incomplete poll. Missing {', '.join(sorted(missing))}.", file=sys.stderr)
+        if missing or poll_errors:
+            completed = False
 
     print(json.dumps(states, indent=2, default=str))
     return 0 if completed and not any(result.failure for result in command_results) else 1

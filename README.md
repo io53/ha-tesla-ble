@@ -309,7 +309,10 @@ The CLI requests DRIVER access when pairing and stores its own key in
 `~/.tesla-ble/carcheck-<VIN>.json`. Pair HA separately. Existing keys retain
 their permissions until removed from the vehicle. Polling does not intentionally
 wake the car. Use `--wake` when needed.
-Failed or incomplete requests return a nonzero exit code.
+Failed or incomplete requests return a nonzero exit code. A full poll needs
+status, charging, climate, drive, closures and tire pressure readings.
+If the car is sleeping and skips part of a poll, the CLI prints the readings
+it received and lists missing groups on standard error.
 
 For hardware testing, keep the car parked, have a key card ready, and observe
 physical controls with sufficient clearance. Check pairing and full polling on
