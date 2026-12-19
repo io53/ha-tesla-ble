@@ -10,7 +10,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
@@ -101,14 +101,25 @@ class TeslaBLEConfigFlow(ConfigFlow, domain=DOMAIN):
         self._role = "DRIVER"
         self._discovered: dict[str, str | None] = {}
 
+    def _known_addresses(self) -> set[str]:
+        """Include ignores made both before and after the VIN replaced the flow ID."""
+        addresses: set[str] = set()
+        for entry in self._async_current_entries(include_ignore=True):
+            if entry.source == SOURCE_IGNORE:
+                if entry.unique_id:
+                    addresses.add(entry.unique_id)
+                addresses.update(
+                    key.key for key in entry.discovery_keys.get("bluetooth", ()) if isinstance(key.key, str)
+                )
+            elif address := entry.data.get(CONF_ADDRESS):
+                addresses.add(address)
+        return addresses
+
     async def async_step_bluetooth(self, discovery_info: BluetoothServiceInfoBleak) -> ConfigFlowResult:
         """A Bluetooth advertisement matched a Tesla discovery matcher."""
         if not _is_tesla_advert(discovery_info):
             return self.async_abort(reason="not_supported")
-        if any(
-            entry.data.get(CONF_ADDRESS) == discovery_info.address
-            for entry in self._async_current_entries(include_ignore=False)
-        ):
+        if discovery_info.address in self._known_addresses():
             return self.async_abort(reason="already_configured")
         if not await self._async_still_advertising(discovery_info.address):
             return self.async_abort(reason="not_seen")
@@ -142,12 +153,7 @@ class TeslaBLEConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(address, raise_on_progress=False)
             return await self.async_step_vin()
 
-        # Configured entries keep the address in data; a discovery ignored before
-        # VIN entry keeps it in unique_id. Later ignores store the VIN instead.
-        known_addresses = {
-            entry.data.get(CONF_ADDRESS) or entry.unique_id
-            for entry in self._async_current_entries(include_ignore=True)
-        }
+        known_addresses = self._known_addresses()
         for info in bluetooth.async_discovered_service_info(self.hass):
             if info.address in known_addresses or not _is_tesla_advert(info):
                 continue

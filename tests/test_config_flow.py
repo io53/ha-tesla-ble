@@ -9,6 +9,7 @@ import pytest
 import voluptuous as vol
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.components import bluetooth
+from homeassistant.helpers.discovery_flow import DiscoveryKey
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.tesla_ble import config_flow as config_flow_module
@@ -219,6 +220,37 @@ async def test_bluetooth_discovery_flow_can_be_ignored(hass, settled_advert) -> 
     )
     flow = next(f for f in hass.config_entries.flow.async_progress() if f["flow_id"] == result["flow_id"])
     assert flow["context"].get("unique_id") == ADDRESS
+
+
+@pytest.mark.parametrize("after_vin", [False, True])
+async def test_bluetooth_rediscovery_respects_ignore(hass, settled_advert, after_vin):
+    """An ignored discovery stays hidden after the car returns to range."""
+    import tesla_ble
+
+    flow = hass.config_entries.flow
+    key = DiscoveryKey(domain="bluetooth", version=1, key=ADDRESS)
+    advert = _discovered(ADDRESS, tesla_ble.get_vin_advertisement_name(VIN))
+
+    async def discover():
+        return await flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_BLUETOOTH, "discovery_key": key},
+            data=advert,
+        )
+
+    result = await discover()
+    assert result["step_id"] == "vin"
+    if after_vin:
+        result = await flow.async_configure(result["flow_id"], {CONF_VIN: VIN})
+        assert result["step_id"] == "role"
+    await flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_IGNORE, "discovery_key": key},
+        data={"unique_id": VIN if after_vin else ADDRESS, "title": "Ignored Tesla"},
+    )
+    assert (await discover())["type"] == data_entry_flow.FlowResultType.ABORT
+    with patch.object(bluetooth, "async_discovered_service_info", return_value=[advert]):
+        assert (await flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER}))["step_id"] == "manual"
 
 
 async def test_bluetooth_discovery_ignores_passing_vehicle(hass, monkeypatch) -> None:
