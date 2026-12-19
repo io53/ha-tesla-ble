@@ -13,6 +13,7 @@ from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 
 import tesla_ble
 
@@ -283,14 +284,25 @@ class TeslaBLEConfigFlow(ConfigFlow, domain=DOMAIN):
                 ):
                     errors[CONF_ADDRESS] = "name_mismatch"
                 else:
-                    if entry.update_listeners:
-                        return self.async_update_and_abort(entry, data_updates={CONF_ADDRESS: address})
-                    return self.async_update_reload_and_abort(entry, data_updates={CONF_ADDRESS: address})
+                    return self._update_address(entry, address)
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=vol.Schema({vol.Required(CONF_ADDRESS, default=entry.data[CONF_ADDRESS]): str}),
             errors=errors,
         )
+
+    def _update_address(self, entry: ConfigEntry, address: str) -> ConfigFlowResult:
+        """Replace the old connection before entity setup merges in the new one."""
+        old = (dr.CONNECTION_BLUETOOTH, entry.data[CONF_ADDRESS])
+        new = (dr.CONNECTION_BLUETOOTH, address)
+        update = self.async_update_and_abort if entry.update_listeners else self.async_update_reload_and_abort
+        result = update(entry, data_updates={CONF_ADDRESS: address})
+        if old != new:
+            registry = dr.async_get(self.hass)
+            for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+                if (DOMAIN, entry.data[CONF_VIN]) in device.identifiers and old in device.connections:
+                    registry.async_update_device(device.id, new_connections=(device.connections - {old}) | {new})
+        return result
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
         return await self.async_step_reauth_confirm()

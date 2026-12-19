@@ -9,6 +9,7 @@ import pytest
 import voluptuous as vol
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.components import bluetooth
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.discovery_flow import DiscoveryKey
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -319,6 +320,11 @@ async def test_reconfigure_preserves_vin_and_credentials(hass, sim, monkeypatch,
 
     entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
     old_key = entry.runtime_data._store.load("private_key")
+    registry = dr.async_get(hass)
+    device = dr.async_entries_for_config_entry(registry, entry.entry_id)[0]
+    assert (dr.CONNECTION_BLUETOOTH, ADDRESS) in device.connections
+    unrelated = (dr.CONNECTION_NETWORK_MAC, "aa:bb:cc:dd:ee:11")
+    registry.async_update_device(device.id, new_connections=device.connections | {unrelated})
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
     )
@@ -330,6 +336,7 @@ async def test_reconfigure_preserves_vin_and_credentials(hass, sim, monkeypatch,
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.data == {CONF_VIN: VIN, CONF_ADDRESS: "11:22:33:44:55:66"}
     assert entry.runtime_data._store.load("private_key") == old_key
+    assert registry.async_get(device.id).connections == {unrelated, (dr.CONNECTION_BLUETOOTH, "11:22:33:44:55:66")}
 
 
 async def test_duplicate_address_aborts(hass) -> None:
