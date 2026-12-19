@@ -123,10 +123,12 @@ Open the Tesla BLE device page to find its sensors and controls.
 Vehicle controls wait for a reply. If the vehicle rejects an action, Home
 Assistant reports an error to the caller. A successful reply acknowledges the
 command. Check the refreshed state to verify the result. Pairing and manual
-data refresh run in the background.
+data refresh run in the background. Repeated refreshes share the pending
+request so a burst of button presses leaves room for vehicle controls.
 
-If a control is still pending 60 seconds after queuing, or the caller cancels
-it, the integration disconnects to stop further retries. This clears other
+If a Bluetooth write stalls for 10 seconds, a control is still pending 60
+seconds after queuing, or the caller cancels it, the integration disconnects
+to stop further retries. This clears other
 pending requests for the same car. A command may already have reached the car,
 so check its state before retrying.
 

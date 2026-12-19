@@ -1911,6 +1911,47 @@ async def test_polling_switch_pauses_and_persists(hass, sim, monkeypatch, hass_s
     assert entry.runtime_data._store.load("polling") == b"1"
 
 
+async def test_refresh_burst_leaves_room_for_controls(hass, sim, monkeypatch, hass_storage):
+    """Five refresh presses before the next tick should only queue one batch."""
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    await manager.async_force_update()
+    pending = manager._vehicle.pending_command_count
+    assert pending > 0
+    for _ in range(4):
+        await manager.async_force_update()
+    assert manager._vehicle.pending_command_count == pending
+    command = asyncio.create_task(manager.async_lock_doors(True))
+    for _ in range(200):
+        await asyncio.sleep(0.02)
+        if command.done() and not manager._vehicle.pending_command_count:
+            break
+        await manager._async_tick(None)
+    await asyncio.wait_for(command, 1)
+    assert manager.last_command == "Lock: ok"
+    assert not manager._vehicle.pending_command_count
+    sim.set_battery_level(78)
+    await manager.async_force_update()
+    await settle_until(hass, lambda: manager.charge_state.get("battery_level") == 78)
+
+
+async def test_refresh_declines_batch_that_would_fill_queue(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    await manager.async_ensure_connected()
+    used = manager_module.NATIVE_QUEUE_CAPACITY - len(manager_module.TELEMETRY_STATES)
+    for _ in range(used):
+        manager._vehicle.vcsec_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
+    with pytest.raises(HomeAssistantError, match="queue is busy"):
+        await manager.async_force_update()
+    assert manager._vehicle.pending_command_count == used
+    await manager._async_disconnect()
+    await manager.async_force_update()
+    assert manager._vehicle.pending_command_count == len(manager_module.TELEMETRY_STATES)
+
+
 async def test_periodic_polls_do_not_fill_queue_behind_existing_work(hass, sim, monkeypatch, hass_storage):
     from custom_components.tesla_ble import manager as manager_module
 

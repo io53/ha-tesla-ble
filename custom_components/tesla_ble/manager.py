@@ -76,6 +76,9 @@ ARRIVAL_ABSENCE_SECONDS = 300
 PROBE_WINDOW_SECONDS = 180
 REFRESH_COOLDOWN_SECONDS = 660
 COMMAND_TIMEOUT_SECONDS = 60
+# tesla-ble 6.7.0 holds 32 commands. A manual refresh queues one per
+# telemetry group. Leave at least one free slot for a vehicle control.
+NATIVE_QUEUE_CAPACITY = 32
 
 # Infotainment data arrives on the current poll cadence; the vehicle status
 # arrives from VCSEC, and update state only refreshes on demand.
@@ -183,6 +186,7 @@ class TeslaBLEManager:
         self._stop_cancel: Callable[[], None] | None = None
         self._next_vcsec_poll = 0.0
         self._refresh_pending = False
+        self._force_refresh_active = False
         self._unreachable_since: float | None = None
         self._probe_pending = False
         self._last_genuine_activity: float | None = None
@@ -781,6 +785,7 @@ class TeslaBLEManager:
 
     def _handle_disconnect(self) -> None:
         self.connected = False
+        self._force_refresh_active = False
         self._state_received_at.pop("vehicle_status", None)
         self._poll_policy.begin_probe_window(monotonic_ms(), 0)
         self._probe_pending = False
@@ -856,6 +861,8 @@ class TeslaBLEManager:
             else:
                 self._vehicle.loop()
                 await self._transport.async_flush()
+                if not self._vehicle.pending_command_count:
+                    self._force_refresh_active = False
         self._update_rssi()
         await self._async_handle_polls()
         await self._async_handle_idle_disconnect()
@@ -1156,6 +1163,12 @@ class TeslaBLEManager:
             if self.requires_reauth:
                 raise HomeAssistantError("Pairing required. Reauthenticate Tesla BLE in Settings → Devices & services")
             await self._async_ensure_connected()
+            pending = self._vehicle.pending_command_count
+            if pending and self._force_refresh_active:
+                return
+            if pending + len(TELEMETRY_STATES) >= NATIVE_QUEUE_CAPACITY:
+                raise HomeAssistantError("Vehicle command queue is busy. Try refreshing again shortly.")
+            self._force_refresh_active = True
             self._last_activity = time.monotonic()
             self._vehicle.vcsec_poll()
             wake_policy = tesla_ble.WakePolicy.WAKE_IF_NEEDED if self.can_wake else tesla_ble.WakePolicy.NO_WAKE_SKIP
