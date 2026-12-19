@@ -10,7 +10,8 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .manager import INFOTAINMENT_STATES, TeslaBLEManager
+from .manager import TeslaBLEManager
+from .polling import INFOTAINMENT_STATES
 
 
 def async_add_supported_entities(

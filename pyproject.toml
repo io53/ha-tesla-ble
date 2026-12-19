@@ -43,6 +43,7 @@ follow_imports = "silent"
 files = [
     "custom_components/tesla_ble/ble.py",
     "custom_components/tesla_ble/charging.py",
+    "custom_components/tesla_ble/polling.py",
     "custom_components/tesla_ble/storage.py",
     "custom_components/tesla_ble/const.py",
 ]

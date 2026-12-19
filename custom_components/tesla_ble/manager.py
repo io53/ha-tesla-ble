@@ -26,24 +26,19 @@ from .charging import ChargingEnergy
 from .const import (
     CONF_ADDRESS,
     CONF_DISCONNECT_DELAY,
-    CONF_INFOTAINMENT_POLL_INTERVAL_ACTIVE,
-    CONF_INFOTAINMENT_POLL_INTERVAL_AWAKE,
-    CONF_INFOTAINMENT_SLEEP_TIMEOUT,
     CONF_PAIR_ON_SETUP,
     CONF_ROLE,
     CONF_VCSEC_POLL_INTERVAL,
     CONF_VIN,
     CONNECT_RETRY_BACKOFF,
     DEFAULT_DISCONNECT_DELAY,
-    DEFAULT_INFOTAINMENT_POLL_INTERVAL_ACTIVE,
-    DEFAULT_INFOTAINMENT_POLL_INTERVAL_AWAKE,
-    DEFAULT_INFOTAINMENT_SLEEP_TIMEOUT,
     DEFAULT_VCSEC_POLL_INTERVAL,
     DOMAIN,
     ISSUE_PAIRING_REQUIRED,
     ROLE_LABELS,
     TICK_INTERVAL,
 )
+from .polling import INFOTAINMENT_STATES, TELEMETRY_STATES, PollSchedule
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -66,32 +61,10 @@ RSSI_MAX_AGE_SECONDS = 300
 # Presence is not activity. A proven return gets a short, non-renewable probe
 # window; reconnects/reloads share a persisted cooldown, even if probes fail.
 ARRIVAL_ABSENCE_SECONDS = 300
-PROBE_WINDOW_SECONDS = 180
-REFRESH_COOLDOWN_SECONDS = 660
 COMMAND_TIMEOUT_SECONDS = 60
 # tesla-ble 6.7.0 holds 32 commands. A manual refresh queues one per
 # telemetry group. Leave at least one free slot for a vehicle control.
 NATIVE_QUEUE_CAPACITY = 32
-
-# Infotainment data arrives on the current poll cadence; the vehicle status
-# arrives from VCSEC, and update state only refreshes on demand.
-INFOTAINMENT_STATES = (
-    "charge_state",
-    "climate_state",
-    "closures_state",
-    "drive_state",
-    "tire_pressure_state",
-)
-TELEMETRY_STATES = ("vehicle_status", "software_update_state", *INFOTAINMENT_STATES)
-POLL_STATE_NAMES = {
-    "VCSEC Poll": "vehicle_status",
-    "Charge State Poll": "charge_state",
-    "Climate State Poll": "climate_state",
-    "Drive State Poll": "drive_state",
-    "Closures State Poll": "closures_state",
-    "Tire Pressure Poll": "tire_pressure_state",
-    "Software Update Poll": "software_update_state",
-}
 
 
 def monotonic_ms() -> int:
@@ -153,14 +126,8 @@ class TeslaBLEManager:
         self._tick_cancel: Callable[[], None] | None = None
         self._stop_cancel: Callable[[], None] | None = None
         self._next_vcsec_poll = 0.0
-        self._refresh_pending = False
         self._force_refresh_active = False
         self._unreachable_since: float | None = None
-        self._probe_pending = False
-        self._last_genuine_activity: float | None = None
-        self._poll_decision: dict[str, Any] = {}
-        self._poll_attempts: dict[str, dict[str, Any]] = {}
-        self._last_poll_error: str | None = None
         self._pairing_notification_id = f"{DOMAIN}_pairing_{entry.entry_id}"
         self._pairing_pending = False
         self._pairing_tasks: set[asyncio.Task] = set()
@@ -175,16 +142,7 @@ class TeslaBLEManager:
         # Vehicle sees the persisted private key and sessions.
         self._vehicle: tesla_ble.Vehicle | None = None
 
-        self._poll_policy = tesla_ble.InfotainmentPollPolicy()
-        self._poll_policy.set_awake_interval_ms(
-            options.get(CONF_INFOTAINMENT_POLL_INTERVAL_AWAKE, DEFAULT_INFOTAINMENT_POLL_INTERVAL_AWAKE) * 1000
-        )
-        self._poll_policy.set_active_interval_ms(
-            options.get(CONF_INFOTAINMENT_POLL_INTERVAL_ACTIVE, DEFAULT_INFOTAINMENT_POLL_INTERVAL_ACTIVE) * 1000
-        )
-        self._poll_policy.set_sleep_timeout_ms(
-            options.get(CONF_INFOTAINMENT_SLEEP_TIMEOUT, DEFAULT_INFOTAINMENT_SLEEP_TIMEOUT) * 1000
-        )
+        self._schedule = PollSchedule(self._store, options)
 
     @property
     def energy_total(self) -> float:
@@ -245,12 +203,7 @@ class TeslaBLEManager:
         await self._store.async_flush()
         self._energy.start()
         self._configure_vehicle()
-        # A reload is not evidence of activity. Start backed off, allowing only
-        # the bounded initial probe until live activity is actually observed.
-        self._poll_policy.update(
-            (monotonic_ms() - self._poll_policy.sleep_timeout_ms - 1) & 0xFFFFFFFF, False, False, False
-        )
-        self._poll_policy.on_poll(monotonic_ms())
+        self._schedule.start(monotonic_ms())
         self._key_rejected = self._store.load("key_rejected") == b"1"
         self._sync_pairing()
         self._update_rssi()
@@ -274,7 +227,7 @@ class TeslaBLEManager:
         self._vehicle.set_closures_state_callback(self._on_closures_state)
         self._vehicle.set_software_update_state_callback(self._on_software_update_state)
         self._vehicle.set_key_not_paired_callback(self._on_key_not_paired)
-        self._vehicle.set_poll_result_callback(self._on_poll_result)
+        self._vehicle.set_poll_result_callback(self._schedule.on_result)
 
     def _key_id(self) -> bytes | None:
         key = self._store.load("private_key")
@@ -452,9 +405,9 @@ class TeslaBLEManager:
             # Freshness is an observation contract for decisions that need current
             # data (poll cadence, diagnostics); availability keeps the last
             # observation while vehicle status stays live.
-            interval = self._poll_policy.awake_interval_ms / 1000
+            interval = self._schedule.policy.awake_interval_ms / 1000
         else:
-            interval = self._poll_policy.sleep_timeout_ms / 1000
+            interval = self._schedule.policy.sleep_timeout_ms / 1000
         return time.monotonic() - received <= max(120, interval * 2)
 
     def state_available(self, state: str) -> bool:
@@ -518,7 +471,7 @@ class TeslaBLEManager:
         self._store.remove("key_rejected")
         self.paired = True
         self._store.save("paired_key", self._key_id())
-        self._refresh_pending = True
+        self._schedule.refresh_pending = True
         self._next_vcsec_poll = 0.0
         self._async_update_pairing_issue()
 
@@ -543,7 +496,7 @@ class TeslaBLEManager:
         # Pairing must be re-proven by a real session, not a cached marker.
         self.paired = False
         self._store.remove("paired_key")
-        self._refresh_pending = True
+        self._schedule.refresh_pending = True
         self._next_vcsec_poll = 0.0
         self._notify()
 
@@ -594,35 +547,10 @@ class TeslaBLEManager:
                 for door in ("front_driver_door", "front_passenger_door", "rear_driver_door", "rear_passenger_door")
             )
         ):
-            self._record_genuine_activity()
+            self._schedule.record_activity(time.monotonic())
         self.vehicle_status = status
-        if status.get("asleep") is not False:
-            self._poll_policy.begin_probe_window(monotonic_ms(), 0)
-            self._probe_pending = False
-            self._refresh_pending = False
-        else:
-            if woke and not self._probe_pending:
-                self._request_passive_refresh()
-            if self._probe_pending:
-                self._poll_policy.begin_probe_window(monotonic_ms(), PROBE_WINDOW_SECONDS * 1000)
-                self._probe_pending = False
-                self._refresh_pending = True
+        self._schedule.observe_status(monotonic_ms(), awake=status.get("asleep") is False, woke=woke)
         self._received_state("vehicle_status")
-
-    def _record_genuine_activity(self) -> None:
-        """Only live activity or a successful user action buys idle time."""
-        self._last_genuine_activity = time.monotonic()
-        self._poll_policy.reset()
-
-    def _on_poll_result(self, name: str, result: tesla_ble.CommandResult) -> None:
-        if state := POLL_STATE_NAMES.get(name):
-            attempt = self._poll_attempts.setdefault(state, {})
-            attempt.update(
-                outcome=result.outcome,
-                reason=result.terminal_reason,
-                error=result.error_message,
-                completed_at=dt_util.utcnow().isoformat(),
-            )
 
     def _on_charge_state(self, state: dict[str, Any]) -> None:
         _LOGGER.debug(
@@ -652,7 +580,7 @@ class TeslaBLEManager:
             "present" if any(key.startswith("active_route_") for key in state) else "absent",
         )
         if state.get("shift_state") in ("D", "R", "N"):
-            self._record_genuine_activity()
+            self._schedule.record_activity(time.monotonic())
         self._received_state("drive_state")
 
     def _on_tire_pressure_state(self, state: dict[str, Any]) -> None:
@@ -698,9 +626,7 @@ class TeslaBLEManager:
         self._energy.disconnected()
         self._force_refresh_active = False
         self._state_received_at.pop("vehicle_status", None)
-        self._poll_policy.begin_probe_window(monotonic_ms(), 0)
-        self._probe_pending = False
-        self._refresh_pending = False
+        self._schedule.cancel_probes(monotonic_ms())
         if self._vehicle is not None:
             self._vehicle.set_connected(False)
         self._notify()
@@ -737,7 +663,7 @@ class TeslaBLEManager:
         self._last_activity = time.monotonic()
         self._connect_blocked_until = 0.0
         self._next_vcsec_poll = 0.0
-        self._request_passive_refresh()
+        self._schedule.request_passive_refresh()
         self._notify()
 
     async def _async_disconnect(self) -> None:
@@ -807,56 +733,19 @@ class TeslaBLEManager:
             if not was_reachable or self._unreachable_since is not None:
                 absent = self._unreachable_since
                 if absent is not None and now - absent >= ARRIVAL_ABSENCE_SECONDS:
-                    self._request_passive_refresh()
+                    self._schedule.request_passive_refresh()
                 self._next_vcsec_poll = 0.0
                 self._connect_blocked_until = 0.0
             self._unreachable_since = None
 
-    def _request_passive_refresh(self) -> None:
-        """Coalesce adverts/links; persist the budget so reloads cannot renew it."""
-        saved = self._store.load("passive_refresh_at")
-        try:
-            last = dt_util.parse_datetime(saved.decode()) if saved else None
-            elapsed = (dt_util.utcnow() - last).total_seconds() if last else None
-        except ValueError, TypeError, UnicodeError:
-            elapsed = None
-        if elapsed is not None and 0 <= elapsed < REFRESH_COOLDOWN_SECONDS:
-            return
-        self._store.save("passive_refresh_at", dt_util.utcnow().isoformat().encode())
-        self._probe_pending = True
-
     @property
     def polling_diagnostics(self) -> dict[str, Any]:
-        """Do not confuse a queued request, a cached value and an observation."""
-        now = time.monotonic()
-        utcnow = dt_util.utcnow()
-        return {
-            "decision": self._poll_decision,
-            "probe_window": self._poll_policy.probe_window_active(monotonic_ms()),
-            "genuine_activity_age_seconds": (
-                now - self._last_genuine_activity if self._last_genuine_activity is not None else None
-            ),
-            "last_error": self._last_poll_error,
-            "groups": {
-                state: {
-                    "observation_age_seconds": (
-                        max(0, (utcnow - self.state_observed_at[state]).total_seconds())
-                        if state in self.state_observed_at
-                        else None
-                    ),
-                    "fresh": self.state_fresh(state),
-                    "available": self.state_available(state),
-                    "poll": self._poll_attempts.get(state),
-                }
-                for state in TELEMETRY_STATES
-            },
-        }
+        return self._schedule.diagnostics(
+            time.monotonic(), self.state_observed_at, self.state_fresh, self.state_available
+        )
 
-    def _infotainment_poll_decision(self, now_ms: int) -> dict[str, Any]:
+    def _infotainment_due(self, now_ms: int) -> bool:
         is_asleep = not (self.state_fresh("vehicle_status") and self.vehicle_status.get("asleep") is False)
-        if is_asleep:
-            self._poll_policy.begin_probe_window(now_ms, 0)
-            self._refresh_pending = False
         is_charging = (
             not is_asleep
             and self.state_fresh("charge_state")
@@ -867,17 +756,7 @@ class TeslaBLEManager:
             and self.state_fresh("closures_state")
             and tesla_ble.sentry_mode_active(self.closures_state.get("sentry_mode_state", 0))
         )
-        decision = self._poll_policy.update(now_ms, is_asleep, is_charging, is_sentry)
-        self._poll_decision = {
-            "effective_interval_seconds": decision["interval_ms"] / 1000,
-            "idle_backoff": decision["wake_policy"] == tesla_ble.WakePolicy.NO_WAKE_SKIP and not is_asleep,
-            "asleep": is_asleep,
-            "charging": is_charging,
-            "sentry": is_sentry,
-            "probe_window": self._poll_policy.probe_window_active(now_ms) and not is_asleep,
-            "automatic_wake_policy": "NO_WAKE_SKIP",
-        }
-        return decision
+        return self._schedule.infotainment_due(now_ms, asleep=is_asleep, charging=is_charging, sentry=is_sentry)
 
     async def _async_handle_polls(self) -> None:
         # A user-requested repair can check the existing key once even when
@@ -891,10 +770,7 @@ class TeslaBLEManager:
         now = time.monotonic()
         now_ms = monotonic_ms()
         vcsec_due = now >= self._next_vcsec_poll
-        decision = self._infotainment_poll_decision(now_ms)
-        infotainment_due = not self._poll_decision["asleep"] and (
-            self._refresh_pending or self._poll_policy.should_poll(now_ms, decision["interval_ms"])
-        )
+        infotainment_due = self._infotainment_due(now_ms)
         if not (vcsec_due or infotainment_due):
             return
 
@@ -903,7 +779,7 @@ class TeslaBLEManager:
                 await self._async_ensure_connected()
             except HomeAssistantError:
                 # Back off; try again on a later tick.
-                self._last_poll_error = "connect_failed"
+                self._schedule.last_error = "connect_failed"
                 self._next_vcsec_poll = now + CONNECT_RETRY_BACKOFF.total_seconds()
                 return
 
@@ -912,19 +788,19 @@ class TeslaBLEManager:
             return
         if vcsec_due or not self.state_fresh("vehicle_status"):
             self._repair_probe_pending = False
-            self._poll_attempts["vehicle_status"] = {"outcome": "pending"}
+            self._schedule.mark_pending(("vehicle_status",))
             self._vehicle.vcsec_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
             self._next_vcsec_poll = now + self.vcsec_poll_interval
         if (
             self.polling
-            and (infotainment_due or self._refresh_pending)
+            and (infotainment_due or self._schedule.refresh_pending)
             and (self.state_fresh("vehicle_status") and self.vehicle_status.get("asleep") is False)
         ):
-            self._last_poll_error = None
-            self._poll_attempts.update({state: {"outcome": "pending"} for state in INFOTAINMENT_STATES})
+            self._schedule.last_error = None
+            self._schedule.mark_pending(INFOTAINMENT_STATES)
             self._vehicle.infotainment_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
-            self._poll_policy.on_poll(now_ms)
-        self._refresh_pending = False
+            self._schedule.policy.on_poll(now_ms)
+        self._schedule.refresh_pending = False
         await self._transport.async_flush()
 
     async def _async_handle_idle_disconnect(self) -> None:
@@ -948,7 +824,7 @@ class TeslaBLEManager:
             if result.success:
                 text = f"{name}: ok"
                 if name not in ("Pair", "Regenerate Key"):
-                    self._record_genuine_activity()
+                    self._schedule.record_activity(time.monotonic())
             elif result.skipped:
                 text = f"{name}: skipped"
             else:
@@ -1080,13 +956,14 @@ class TeslaBLEManager:
             if pending + len(TELEMETRY_STATES) >= NATIVE_QUEUE_CAPACITY:
                 raise HomeAssistantError("Vehicle command queue is busy. Try refreshing again shortly.")
             self._force_refresh_active = True
+            self._schedule.mark_pending(TELEMETRY_STATES)
             self._last_activity = time.monotonic()
             self._vehicle.vcsec_poll()
             wake_policy = tesla_ble.WakePolicy.WAKE_IF_NEEDED if self.can_wake else tesla_ble.WakePolicy.NO_WAKE_SKIP
             self._vehicle.infotainment_poll(wake_policy)
             self._vehicle.software_update_poll(wake_policy)
-            self._poll_policy.on_poll(monotonic_ms())
-            self._refresh_pending = False
+            self._schedule.policy.on_poll(monotonic_ms())
+            self._schedule.refresh_pending = False
             self._next_vcsec_poll = time.monotonic() + self.vcsec_poll_interval
             if not self.can_wake:
                 self.last_command = "Refresh: requested without waking. Wake the car manually if data stays unchanged."

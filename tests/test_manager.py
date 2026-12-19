@@ -1478,7 +1478,7 @@ async def test_return_home_refreshes_without_waiting_or_waking(
     sim.set_battery_level(61)
     sim.set_sleeping(sleeping)
     manager._next_vcsec_poll = time.monotonic() + 3600
-    manager._poll_policy.on_poll(manager_module.monotonic_ms())
+    manager._schedule.policy.on_poll(manager_module.monotonic_ms())
     manager._connect_blocked_until = time.monotonic() + 3600
     assert not manager.reachable
     manager._update_rssi()
@@ -1515,7 +1515,7 @@ async def test_return_home_refreshes_without_waiting_or_waking(
         assert not manager.state_fresh("charge_state")
         # A live status keeps the last observation visible between the slower polls.
         assert manager.state_available("charge_state")
-        manager._infotainment_poll_decision(manager_module.monotonic_ms())
+        manager._infotainment_due(manager_module.monotonic_ms())
         assert manager.polling_diagnostics["decision"]["effective_interval_seconds"] == 660
         manager._on_vehicle_status(dict(manager.vehicle_status, asleep=True))
         assert not manager.state_fresh("charge_state")
@@ -1552,7 +1552,7 @@ async def test_idle_resumption_requires_live_activity(hass, sim, monkeypatch, ha
     if signal == "control":
         await manager.async_lock_doors(False)
         await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
-    manager._infotainment_poll_decision(manager_module.monotonic_ms())
+    manager._infotainment_due(manager_module.monotonic_ms())
     interval = manager.polling_diagnostics["decision"]["effective_interval_seconds"]
     assert interval == (660 if signal in ("awake", "presence") else 10 if signal in ("charging", "sentry") else 30)
     # Ending activity starts a finite idle window, not a permanent fast cadence.
@@ -1562,7 +1562,7 @@ async def test_idle_resumption_requires_live_activity(hass, sim, monkeypatch, ha
     manager._on_closures_state({"sentry_mode_state": 0})
     clock.value += 661
     manager._on_vehicle_status(dict(manager.vehicle_status, asleep=False))
-    manager._infotainment_poll_decision(manager_module.monotonic_ms())
+    manager._infotainment_due(manager_module.monotonic_ms())
     assert manager.polling_diagnostics["decision"]["effective_interval_seconds"] == 660
 
 
@@ -1579,7 +1579,7 @@ async def test_reconnects_adverts_and_reload_do_not_renew_refresh_budget(hass, s
         manager.rssi = None
         manager._state_received_at.pop("vehicle_status", None)
         manager._update_rssi()
-        assert not manager._refresh_pending
+        assert not manager._schedule.refresh_pending
         assert not manager.polling_diagnostics["probe_window"]
     sim.set_battery_level(91)
     await manager.async_set_polling(True)
@@ -1605,7 +1605,7 @@ async def test_partial_arrival_failure_preserves_age_and_bounds_retries(hass, si
     clock = SimpleNamespace(value=time.monotonic() + 1000)
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
     manager._on_vehicle_status(dict(manager.vehicle_status, asleep=False))
-    manager._poll_policy.begin_probe_window(manager_module.monotonic_ms(), 180000)
+    manager._schedule.policy.begin_probe_window(manager_module.monotonic_ms(), 180000)
     climate_observed = manager.state_observed_at["climate_state"]
     original_write = manager._ble_adapter.write
     failed = False
@@ -1661,7 +1661,7 @@ async def test_probe_requires_fresh_status_and_cancels_lease(hass, sim, monkeypa
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
     utcnow = dt_util.utcnow() + timedelta(seconds=1000)
     monkeypatch.setattr(dt_util, "utcnow", lambda: utcnow)
-    manager._poll_policy.begin_probe_window(manager_module.monotonic_ms(), 180000)
+    manager._schedule.policy.begin_probe_window(manager_module.monotonic_ms(), 180000)
     assert manager.vehicle_status["asleep"] is False
     if event == "reconnect":
         await manager._async_disconnect()
@@ -1699,7 +1699,7 @@ async def test_stale_status_cancels_pending_probe_refresh(hass, sim, monkeypatch
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
     utcnow = dt_util.utcnow() + timedelta(seconds=1000)
     monkeypatch.setattr(dt_util, "utcnow", lambda: utcnow)
-    manager._poll_policy.on_poll(manager_module.monotonic_ms())
+    manager._schedule.policy.on_poll(manager_module.monotonic_ms())
     manager._on_vehicle_status(dict(manager.vehicle_status, asleep=True))
     manager._on_vehicle_status(dict(manager.vehicle_status, asleep=False))
     assert manager.polling_diagnostics["probe_window"]
@@ -1728,8 +1728,8 @@ async def test_automatic_poll_does_not_wake_car_with_stale_awake_telemetry(hass,
         hass, lambda: manager.vehicle_status.get("asleep") and manager._vehicle.pending_command_count == 0
     )
     manager.vehicle_status = dict(manager.vehicle_status, asleep=False)
-    manager._poll_policy.set_active_interval_ms(0)
-    manager._poll_policy.set_awake_interval_ms(0)
+    manager._schedule.policy.set_active_interval_ms(0)
+    manager._schedule.policy.set_awake_interval_ms(0)
     manager._next_vcsec_poll = time.monotonic() + 3600
     manager.polling = True
     await manager._async_handle_polls()
