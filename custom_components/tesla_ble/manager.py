@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -38,6 +37,7 @@ from .const import (
     ROLE_LABELS,
     TICK_INTERVAL,
 )
+from .pairing import PairingState
 from .polling import INFOTAINMENT_STATES, TELEMETRY_STATES, PollSchedule
 
 if TYPE_CHECKING:
@@ -117,11 +117,7 @@ class TeslaBLEManager:
         self._stopped = False
         self._state_received_at: dict[str, float] = {}
         self.state_observed_at: dict[str, datetime] = {}
-        self.paired = False
-        self._key_rejected = False
-        self._repairing = False
         self._repair_probe_pending = False
-        self._repair_rejection_seen = False
         self._issue_id = f"{ISSUE_PAIRING_REQUIRED}_{entry.entry_id}"
         self._tick_cancel: Callable[[], None] | None = None
         self._stop_cancel: Callable[[], None] | None = None
@@ -136,6 +132,7 @@ class TeslaBLEManager:
 
         self._store = TeslaStore(hass, entry.entry_id)
         self._energy = ChargingEnergy(self._store)
+        self._pairing = PairingState(self._store)
         self._transport = TeslaBleTransport(hass, self.address, self.device_name, self._handle_disconnect)
         self._ble_adapter = HaBleAdapter(self._transport)
         # Created in async_setup() after the store is loaded, so the C++
@@ -204,7 +201,7 @@ class TeslaBLEManager:
         self._energy.start()
         self._configure_vehicle()
         self._schedule.start(monotonic_ms())
-        self._key_rejected = self._store.load("key_rejected") == b"1"
+        self._pairing.restore()
         self._sync_pairing()
         self._update_rssi()
         self._notify()
@@ -229,9 +226,13 @@ class TeslaBLEManager:
         self._vehicle.set_key_not_paired_callback(self._on_key_not_paired)
         self._vehicle.set_poll_result_callback(self._schedule.on_result)
 
-    def _key_id(self) -> bytes | None:
-        key = self._store.load("private_key")
-        return hashlib.sha256(key).hexdigest().encode() if key else None
+    @property
+    def paired(self) -> bool:
+        return self._pairing.paired
+
+    @property
+    def key_rejected(self) -> bool:
+        return self._pairing.rejected
 
     @asynccontextmanager
     async def _work(self) -> AsyncIterator[None]:
@@ -288,7 +289,7 @@ class TeslaBLEManager:
         """Surface a repair issue while no key is paired with the vehicle."""
         if self._vehicle is None:
             return
-        if self.paired or self._key_rejected:
+        if self.paired or self.key_rejected:
             ir.async_delete_issue(self.hass, DOMAIN, self._issue_id)
         else:
             ir.async_create_issue(
@@ -419,7 +420,7 @@ class TeslaBLEManager:
         between polls, whether it is awake or asleep. Once status itself is stale
         all telemetry expires. Advertisements alone cannot confirm reachability.
         """
-        if self._stopped or self._key_rejected:
+        if self._stopped or self.key_rejected:
             return False
         status_fresh = self.state_fresh("vehicle_status")
         if state == "vehicle_status":
@@ -450,27 +451,16 @@ class TeslaBLEManager:
         self._notify()
 
     def _sync_pairing(self) -> None:
-        confirmed = (
-            not self._key_rejected
-            and self._vehicle.has_private_key
-            and self._store.load("paired_key") == self._key_id()
-        )
-        if self.paired != confirmed:
-            self.paired = confirmed
-            if confirmed:
-                self._store.remove("key_rejected")
-            if confirmed and self._pairing_pending:
+        if self._pairing.sync(self._vehicle.has_private_key):
+            if self.paired and self._pairing_pending:
                 self._async_notify_paired()
-            if confirmed and (self.last_command or "").startswith("Pair: failed"):
+            if self.paired and (self.last_command or "").startswith("Pair: failed"):
                 # The car accepted the key after a Pair reply was lost; the failure is stale.
                 self.last_command = PAIR_CONFIRMED_TEXT
             self._async_update_pairing_issue()
 
     def _mark_paired(self) -> None:
-        self._key_rejected = False
-        self._store.remove("key_rejected")
-        self.paired = True
-        self._store.save("paired_key", self._key_id())
+        self._pairing.confirm()
         self._schedule.refresh_pending = True
         self._next_vcsec_poll = 0.0
         self._async_update_pairing_issue()
@@ -483,46 +473,28 @@ class TeslaBLEManager:
     @property
     def repair_rejection_seen(self) -> bool:
         """Whether the car rejected the key again while the user repaired it."""
-        return self._repair_rejection_seen
+        return self._pairing.repair_rejection_seen
 
     def begin_repair(self) -> None:
         """Let the car's answers decide pairing while the user repairs the key."""
-        self._repairing = True
+        self._pairing.begin_repair()
         self._repair_probe_pending = True
-        self._repair_rejection_seen = False
-        self._key_rejected = False
-        # Keep the durable rejection until the vehicle confirms the key. A
-        # cancelled repair or a restart during the probe must not erase it.
-        # Pairing must be re-proven by a real session, not a cached marker.
-        self.paired = False
-        self._store.remove("paired_key")
         self._schedule.refresh_pending = True
         self._next_vcsec_poll = 0.0
         self._notify()
 
     def end_repair(self) -> None:
         """Stop pending enrollment retries and restore any unconfirmed rejection."""
-        self._repairing = False
         self._repair_probe_pending = False
         if self._pairing_pending and not self.paired:
             self._transport.abort()
-        if not self.paired and (self._repair_rejection_seen or self._store.load("key_rejected") == b"1"):
+        if self._pairing.end_repair():
             self._on_key_not_paired()
-        self._repair_rejection_seen = False
         self._notify()
 
     def _on_key_not_paired(self) -> None:
-        if self._stopped:
+        if self._stopped or not self._pairing.reject():
             return
-        if self._repairing:
-            self._repair_rejection_seen = True
-            return
-        if self._key_rejected:
-            return
-        self._key_rejected = True
-        self.paired = False
-        self._store.remove("paired_key")
-        self._store.save("key_rejected", b"1")
         self._state_received_at.clear()
         self.last_command = "Pairing required: the vehicle rejected Home Assistant's key"
         self._async_update_pairing_issue()
@@ -712,7 +684,7 @@ class TeslaBLEManager:
     @property
     def requires_reauth(self) -> bool:
         """Keep vehicle controls gated until reauthentication has finished."""
-        return self._key_rejected or self._repairing
+        return self.key_rejected or self._pairing.repairing
 
     def _update_rssi(self) -> None:
         from homeassistant.components import bluetooth
@@ -761,11 +733,7 @@ class TeslaBLEManager:
     async def _async_handle_polls(self) -> None:
         # A user-requested repair can check the existing key once even when
         # automatic polling is paused. Only the no-wake status request is needed.
-        if (
-            self._key_rejected
-            or self._vehicle.pending_command_count
-            or not (self.polling or self._repair_probe_pending)
-        ):
+        if self.key_rejected or self._vehicle.pending_command_count or not (self.polling or self._repair_probe_pending):
             return
         now = time.monotonic()
         now_ms = monotonic_ms()
@@ -784,7 +752,7 @@ class TeslaBLEManager:
                 return
 
         # The user may have cancelled repair or paused polling while connecting.
-        if self._key_rejected or not (self.polling or self._repair_probe_pending):
+        if self.key_rejected or not (self.polling or self._repair_probe_pending):
             return
         if vcsec_due or not self.state_fresh("vehicle_status"):
             self._repair_probe_pending = False
@@ -935,7 +903,7 @@ class TeslaBLEManager:
             self.last_command = "Pair: waiting for key card tap"
             self._pairing_pending = True
             # Only a new rejection counts against the key-card attempt.
-            self._repair_rejection_seen = False
+            self._pairing.repair_rejection_seen = False
             self._async_notify_pairing(
                 f"Tap a key card on the console of {self.device_name}, confirm the key on "
                 "the touchscreen, and remove the card. Keep the car awake and nearby; the "
@@ -1081,8 +1049,7 @@ class TeslaBLEManager:
     async def async_regenerate_key(self) -> None:
         async with self._work():
             await self._async_disconnect()
-            self.paired = False
-            self._store.remove("paired_key")
+            self._pairing.forget_confirmation()
             self.last_command = "Regenerate Key: pending"
             self._notify()
             results = []

@@ -92,12 +92,15 @@ class TeslaStore(tesla_ble.StorageAdapter):
             _LOGGER.warning("Corrupt stored value for %s, ignoring", key)
             return None
 
+    def key_id(self) -> bytes | None:
+        """Return the identifier used to tie pairing evidence to this key."""
+        key = self.load("private_key")
+        return hashlib.sha256(key).hexdigest().encode() if key else None
+
     def save(self, key: str, data: bytes) -> bool:
-        if key in ("session_vcsec", "session_infotainment"):
-            private_key = self.load("private_key")
-            if private_key:
-                # Vehicle persists sessions only after HMAC/status verification.
-                self.save("paired_key", hashlib.sha256(private_key).hexdigest().encode())
+        if key in ("session_vcsec", "session_infotainment") and (key_id := self.key_id()):
+            # Vehicle persists sessions only after HMAC/status verification.
+            self.save("paired_key", key_id)
         value = base64.b64encode(data).decode("ascii")
         if self._data.get(key) == value:
             return True

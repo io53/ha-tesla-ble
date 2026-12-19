@@ -2053,15 +2053,15 @@ async def test_repair_deleted_vehicle_key_preserves_credentials_and_energy(hass,
     await manager._async_disconnect()
     manager._next_vcsec_poll = 0.0
     manager.polling = True
-    await settle_until(hass, lambda: manager._key_rejected)
+    await settle_until(hass, lambda: manager.key_rejected)
     manager.polling = False
     assert not manager.paired
     assert state_of(hass, "binary_sensor", f"{VIN}_binary_pairing_required") == "on"
     assert not manager.state_available("charge_state")
-    manager._store.save("paired_key", manager._key_id())
+    manager._store.save("paired_key", manager._store.key_id())
     assert await hass.config_entries.async_reload(entry.entry_id)
     manager = entry.runtime_data
-    assert manager._key_rejected and not manager.paired
+    assert manager.key_rejected and not manager.paired
     with pytest.raises(HomeAssistantError, match="Reauthenticate"):
         await manager.async_force_update()
     flows = [
@@ -2080,11 +2080,11 @@ async def test_repair_deleted_vehicle_key_preserves_credentials_and_energy(hass,
             await manager._async_disconnect()
         manager.polling = True
         manager._next_vcsec_poll = 0.0
-        await settle_until(hass, lambda: manager._key_rejected)
+        await settle_until(hass, lambda: manager.key_rejected)
         manager.polling = False
         result = await hass.config_entries.flow.async_configure(flow_id)
         assert result["step_id"] == "reauth_confirm" and result["errors"] == {"base": "pairing_failed"}
-        assert manager._key_rejected and not manager.paired
+        assert manager.key_rejected and not manager.paired
         result = await hass.config_entries.flow.async_configure(flow_id, {})
         assert result["step_id"] == "reauth_pair"
     await settle_until(hass, lambda: manager.last_command == "Pair: ok")
@@ -2094,7 +2094,7 @@ async def test_repair_deleted_vehicle_key_preserves_credentials_and_energy(hass,
     assert manager._store.load("private_key").rstrip(b"\n\x00") == key
     assert await hass.config_entries.async_reload(entry.entry_id)
     manager = entry.runtime_data
-    assert manager.paired and not manager._key_rejected
+    assert manager.paired and not manager.key_rejected
     assert state_of(hass, "binary_sensor", f"{VIN}_binary_pairing_required") == "off"
     assert manager._store.load("private_key").rstrip(b"\n\x00") == key
     assert manager.energy_total == 12.5 and manager.ac_energy_total == 1.25
@@ -2120,7 +2120,7 @@ async def test_aborting_reauth_preserves_rejection(hass, sim, monkeypatch, hass_
     result = await flow.async_configure(flow_id, {})
     assert result["step_id"] == "reauth_pair"
     async with asyncio.timeout(2):
-        while not manager._repairing or (during_pairing and not manager._pairing_pending):
+        while not manager._pairing.repairing or (during_pairing and not manager._pairing_pending):
             await asyncio.sleep(0)
     assert manager._store.load("key_rejected") == b"1"
     with pytest.raises(HomeAssistantError, match="Reauthenticate"):
@@ -2129,8 +2129,8 @@ async def test_aborting_reauth_preserves_rejection(hass, sim, monkeypatch, hass_
         manager._on_key_not_paired()
     flow.async_abort(flow_id)
     await hass.async_block_till_done()
-    assert not manager._repairing
-    assert manager._key_rejected and not manager.paired
+    assert not manager._pairing.repairing
+    assert manager.key_rejected and not manager.paired
     assert not manager._pairing_pending and not manager.pairing_command_pending
     assert manager._store.load("key_rejected") == b"1"
     with pytest.raises(HomeAssistantError, match="Reauthenticate"):
@@ -2150,7 +2150,7 @@ async def test_reauth_finds_existing_key_without_new_pairing_request(
     sim.set_paired(False)
     await manager._async_disconnect()
     manager.polling = True
-    await settle_until(hass, lambda: manager._key_rejected and manager._vehicle.pending_command_count == 0)
+    await settle_until(hass, lambda: manager.key_rejected and manager._vehicle.pending_command_count == 0)
     await manager.async_set_polling(False)
     flows = [
         flow for flow in hass.config_entries.flow.async_progress() if flow["context"].get("entry_id") == entry.entry_id
@@ -2189,7 +2189,7 @@ async def test_reauth_finds_existing_key_without_new_pairing_request(
         assert not manager.polling and manager._store.load("polling") == b"0"
         assert manager.state_observed_at.get("charge_state") == previous_charge
     assert manager._store.load("key_rejected") is None
-    assert manager._store.load("paired_key") == manager._key_id()
+    assert manager._store.load("paired_key") == manager._store.key_id()
     assert state_of(hass, "binary_sensor", f"{VIN}_binary_pairing_required") == "off"
 
 
@@ -2208,7 +2208,7 @@ async def test_reauth_pairs_when_car_never_answers_the_probe(hass, sim, monkeypa
     sim.set_paired(False)
     await manager._async_disconnect()
     manager.polling = True
-    await settle_until(hass, lambda: manager._key_rejected and manager._vehicle.pending_command_count == 0)
+    await settle_until(hass, lambda: manager.key_rejected and manager._vehicle.pending_command_count == 0)
     manager.polling = False
 
     async def unreachable(*args, **kwargs):

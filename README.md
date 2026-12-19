@@ -282,7 +282,7 @@ git diff --check
 
 Offline tests cover transport, commands/entities, recovery, pairing, credential
 storage, and lifecycle behavior—not radio timing or physical vehicle controls.
-Strict mypy covers transport, storage adapters, and constants.
+Strict mypy covers transport, storage, charging, pairing, polling and constants.
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages
 and PR titles: `type(optional-scope): description`. Use `feat`, `fix`, `docs`,
