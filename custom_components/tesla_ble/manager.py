@@ -61,9 +61,8 @@ PAIR_CONFIRMED_TEXT = "Pair: ok (confirmed by the vehicle)"
 # HA's total_increasing statistics only treat a drop below 90% of the previous
 # reading as a reset; smaller dips are meter jitter/revisions (see sensor/recorder.py).
 ENERGY_RESET_RATIO = 0.9
-# AC energy is integrated from power samples; only the start of a gap is trusted
-# because a stop or restart while unobserved is indistinguishable from a
-# continuing session.
+# Bound estimates between sparse charging samples. A longer gap across
+# link loss or a change to/from zero power starts a fresh baseline.
 AC_ENERGY_MAX_GAP_SECONDS = 300
 
 # Advert RSSI is only meaningful for a few minutes; stale history from
@@ -155,6 +154,7 @@ class TeslaBLEManager:
         self.ac_energy_total = 0.0
         self._ac_energy_last_power: float | None = None
         self._ac_energy_last_time = 0.0
+        self._ac_energy_interrupted = False
         self.climate_state: dict[str, Any] = {}
         self.drive_state: dict[str, Any] = {}
         self.closures_state: dict[str, Any] = {}
@@ -701,18 +701,25 @@ class TeslaBLEManager:
         is_ac = state.get("charger_is_ac")
         if is_ac is None and "fast_charger_present" in state:
             is_ac = not state["fast_charger_present"]
-        if power is None or (is_ac is not True and state.get("charger_power_source") != "disconnected"):
+        if (
+            power is None
+            or not math.isfinite(power)
+            or power < 0
+            or (is_ac is not True and state.get("charger_power_source") != "disconnected")
+        ):
             self._ac_energy_last_power = None
             return
         now = time.monotonic()
         if self._ac_energy_last_power is not None:
             elapsed = now - self._ac_energy_last_time
-            if elapsed > 0:
+            continuous = not self._ac_energy_interrupted and self._ac_energy_last_power > 0 and power > 0
+            if elapsed > 0 and (elapsed <= AC_ENERGY_MAX_GAP_SECONDS or continuous):
                 area = (self._ac_energy_last_power + power) / 2 * min(elapsed, AC_ENERGY_MAX_GAP_SECONDS) / 3_600_000
                 self.ac_energy_total = round(self.ac_energy_total + area, 4)
                 self._save_ac_energy()
         self._ac_energy_last_power = power
         self._ac_energy_last_time = now
+        self._ac_energy_interrupted = False
 
     def _save_ac_energy(self) -> None:
         self._store.save("energy_ac", json.dumps({"total": self.ac_energy_total}).encode())
@@ -785,6 +792,7 @@ class TeslaBLEManager:
 
     def _handle_disconnect(self) -> None:
         self.connected = False
+        self._ac_energy_interrupted = True
         self._force_refresh_active = False
         self._state_received_at.pop("vehicle_status", None)
         self._poll_policy.begin_probe_window(monotonic_ms(), 0)

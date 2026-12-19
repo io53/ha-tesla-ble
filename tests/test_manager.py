@@ -1377,14 +1377,46 @@ async def test_ac_energy_integrates_power_and_survives_reload(hass, sim, monkeyp
 
 
 @pytest.mark.parametrize(
+    ("start_w", "link_loss", "gap", "expected"),
+    [
+        (0, True, 86_400, 0),
+        (0, False, 660, 0),
+        (11000, True, 86_400, 0),
+        (11000, True, 60, 0.1833),
+    ],
+)
+async def test_ac_energy_resumes_after_gap(hass, sim, monkeypatch, hass_storage, start_w, link_loss, gap, expected):
+    """Avoid inventing energy on return while tolerating a brief reconnect."""
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await manager.async_set_polling(False)
+    await manager.async_ensure_connected()
+    clock = SimpleNamespace(value=time.monotonic())
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
+    charging = {"charger_power_w": 11000, "charger_is_ac": True}
+    disconnected = {"charger_power_w": 0, "charger_power_source": "disconnected"}
+    manager._on_charge_state(charging if start_w else disconnected)
+    if link_loss:
+        await manager._async_disconnect()
+    clock.value += gap
+    manager._on_charge_state(charging)
+    assert manager.ac_energy_total == pytest.approx(expected)
+    clock.value += 60
+    manager._on_charge_state(charging)
+    assert manager.ac_energy_total == pytest.approx(expected + 0.1833)
+
+
+@pytest.mark.parametrize(
     "interruption",
     [
         {"charger_power_w": 80000, "charger_is_ac": False},
         {"charger_power_w": 11184, "charger_is_ac": None},
         {"charger_power_w": None, "charger_power": 11, "charger_is_ac": True},
+        {"charger_power_w": float("nan"), "charger_is_ac": True},
+        {"charger_power_w": -10, "charger_is_ac": True},
         {"charger_voltage": 233, "charger_actual_current": 16, "charger_phases": 2, "fast_charger_present": False},
     ],
-    ids=["dc", "unknown-type", "missing-power", "legacy-missing-power"],
+    ids=["dc", "unknown-type", "missing-power", "nan", "negative", "legacy-missing-power"],
 )
 async def test_ac_energy_does_not_bridge_unobserved_intervals(hass, sim, monkeypatch, hass_storage, interruption):
     entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)

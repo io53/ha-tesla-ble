@@ -212,7 +212,10 @@ advertisements and idle timer ticks do not add duplicate entries to Recorder.
   selecting seat heat/cooling does not turn climate on.
 - **Power** uses a phase-aware estimate when available, otherwise reported power.
   Attributes show raw and inferred phases, the multiplier, source and reported
-  power. **Energy** integrates only identified AC power. **Energy added** is
+  power. **Energy** integrates only identified AC power. After a gap longer
+  than five minutes with a Bluetooth disconnect or a zero-power endpoint,
+  the first reading starts a new interval. Otherwise a single interval
+  contributes at most five minutes of estimated energy. **Energy added** is
   the battery-side session total. Neither is a lifetime meter; AC energy is an
   estimate and differs from battery-side energy by charging losses (~5–15%).
 - **Firmware** shows offered updates and their progress. The installed version
