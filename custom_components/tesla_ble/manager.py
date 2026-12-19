@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import math
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -23,6 +22,7 @@ from homeassistant.util import dt as dt_util
 import tesla_ble
 
 from .ble import HaBleAdapter, TeslaBleTransport
+from .charging import ChargingEnergy
 from .const import (
     CONF_ADDRESS,
     CONF_DISCONNECT_DELAY,
@@ -58,12 +58,6 @@ SEAT_COOL_FIELDS = {
 
 CHARGING_ACTIVE_STATES = ("Charging", "Starting")
 PAIR_CONFIRMED_TEXT = "Pair: ok (confirmed by the vehicle)"
-# HA's total_increasing statistics only treat a drop below 90% of the previous
-# reading as a reset; smaller dips are meter jitter/revisions (see sensor/recorder.py).
-ENERGY_RESET_RATIO = 0.9
-# Bound estimates between sparse charging samples. A longer gap across
-# link loss or a change to/from zero power starts a fresh baseline.
-AC_ENERGY_MAX_GAP_SECONDS = 300
 
 # Advert RSSI is only meaningful for a few minutes; stale history from
 # habluetooth must not look like the vehicle is still nearby.
@@ -104,26 +98,6 @@ def monotonic_ms() -> int:
     return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
 
-def charger_power_w(state: dict[str, Any]) -> float | None:
-    """Return derived watts, or reported watts when derived fields are absent."""
-    if "charger_power_w" in state:
-        return state["charger_power_w"]
-    reported = state.get("charger_power")
-    return reported * 1000 if isinstance(reported, (int, float)) and math.isfinite(reported) and reported >= 0 else None
-
-
-def charge_current_setting(state: dict[str, Any]) -> int | None:
-    """Return the charge current the car applies where it is now.
-
-    The car remembers a charge current per charging location and reports the
-    one in force as charge_current_request; charging_amps is the last value
-    set by command, wherever that was. Fall back to it when the car does not
-    report a request.
-    """
-    request = state.get("charge_current_request")
-    return request if request is not None else state.get("charging_amps")
-
-
 class TeslaBLEManager:
     """Drives the C++ Vehicle state machine from the HA event loop."""
 
@@ -148,13 +122,7 @@ class TeslaBLEManager:
         # Observed state (plain dicts produced by the bindings)
         self.vehicle_status: dict[str, Any] = {}
         self.charge_state: dict[str, Any] = {}
-        self.energy_total = 0.0
-        self._energy_last_session: float | None = None
-        self.energy_tracking_since: str | None = None
-        self.ac_energy_total = 0.0
-        self._ac_energy_last_power: float | None = None
         self._ac_energy_last_time = 0.0
-        self._ac_energy_interrupted = False
         self.climate_state: dict[str, Any] = {}
         self.drive_state: dict[str, Any] = {}
         self.closures_state: dict[str, Any] = {}
@@ -200,6 +168,7 @@ class TeslaBLEManager:
         from .storage import TeslaStore
 
         self._store = TeslaStore(hass, entry.entry_id)
+        self._energy = ChargingEnergy(self._store)
         self._transport = TeslaBleTransport(hass, self.address, self.device_name, self._handle_disconnect)
         self._ble_adapter = HaBleAdapter(self._transport)
         # Created in async_setup() after the store is loaded, so the C++
@@ -216,6 +185,18 @@ class TeslaBLEManager:
         self._poll_policy.set_sleep_timeout_ms(
             options.get(CONF_INFOTAINMENT_SLEEP_TIMEOUT, DEFAULT_INFOTAINMENT_SLEEP_TIMEOUT) * 1000
         )
+
+    @property
+    def energy_total(self) -> float:
+        return self._energy.total
+
+    @property
+    def ac_energy_total(self) -> float:
+        return self._energy.ac_total
+
+    @property
+    def energy_tracking_since(self) -> str | None:
+        return self._energy.tracking_since
 
     @property
     def can_control_vehicle(self) -> bool:
@@ -255,44 +236,14 @@ class TeslaBLEManager:
                     self.state_observed_at[state] = observed_at
             except ValueError, TypeError, KeyError:
                 _LOGGER.warning("Could not restore last-known telemetry; waiting for fresh observations")
-        saved_energy = self._store.load("energy")
-        if saved_energy is not None:
-            try:
-                energy = json.loads(saved_energy)
-                total, last = energy["total"], energy["last_session"]
-                if (
-                    not math.isfinite(total)
-                    or total < 0
-                    or (last is not None and (not math.isfinite(last) or last < 0))
-                ):
-                    raise ValueError("Invalid energy counter")
-                self.energy_total = total
-                self._energy_last_session = last
-                self.energy_tracking_since = energy["tracking_since"]
-            except (ValueError, TypeError, KeyError) as err:
-                raise HomeAssistantError(
-                    "Could not restore Tesla BLE energy counter; stored data was preserved"
-                ) from err
-        saved_ac_energy = self._store.load("energy_ac")
-        if saved_ac_energy is not None:
-            try:
-                total = json.loads(saved_ac_energy)["total"]
-                if not math.isfinite(total) or total < 0:
-                    raise ValueError("Invalid AC energy counter")
-                self.ac_energy_total = total
-            except (ValueError, TypeError, KeyError) as err:
-                raise HomeAssistantError(
-                    "Could not restore Tesla BLE AC energy counter; stored data was preserved"
-                ) from err
+        self._energy.restore()
         # Validate both counters and let the native library parse the key
         # before writing anything or allowing automatic enrollment.
         self._vehicle = tesla_ble.Vehicle(self._ble_adapter, self._store)
         if not self._vehicle.has_private_key and self._store.load("private_key") is not None:
             raise HomeAssistantError("Could not load Tesla BLE private key. Restore it from a backup")
         await self._store.async_flush()
-        if saved_energy is None:
-            self.energy_tracking_since = dt_util.utcnow().isoformat()
-            self._save_energy()
+        self._energy.start()
         self._configure_vehicle()
         # A reload is not evidence of activity. Start backed off, allowing only
         # the bounded initial probe until live activity is actually observed.
@@ -682,67 +633,11 @@ class TeslaBLEManager:
             state.get("charge_current_request_max"),
             state.get("charger_actual_current"),
         )
-        session_energy = state.get("charge_energy_added")
-        if isinstance(session_energy, (int, float)) and math.isfinite(session_energy) and session_energy >= 0:
-            session_energy = round(session_energy, 2)
-            if self._energy_last_session is None:
-                self._energy_last_session = session_energy
-            else:
-                delta = round(session_energy - self._energy_last_session, 2)
-                if delta >= 0:
-                    self.energy_total = round(self.energy_total + delta, 2)
-                    self._energy_last_session = session_energy
-                elif session_energy < self._energy_last_session * ENERGY_RESET_RATIO:
-                    # New session: the meter restarted well below the previous reading.
-                    # ponytail: a >10% downward revision of an ended session would still
-                    # double-count; BLE reports no session ID to distinguish it.
-                    self.energy_total = round(self.energy_total + session_energy, 2)
-                    self._energy_last_session = session_energy
-            self._save_energy()
-        self._integrate_ac_energy(state)
+        now = time.monotonic()
+        self._energy.observe(state, now - self._ac_energy_last_time)
+        self._ac_energy_last_time = now
         self.charge_state = state
         self._received_state("charge_state")
-
-    def _integrate_ac_energy(self, state: dict[str, Any]) -> None:
-        """Accumulate AC (wall-side) energy from the car's own power measurements."""
-        power = charger_power_w(state)
-        is_ac = state.get("charger_is_ac")
-        if is_ac is None and "fast_charger_present" in state:
-            is_ac = not state["fast_charger_present"]
-        if (
-            power is None
-            or not math.isfinite(power)
-            or power < 0
-            or (is_ac is not True and state.get("charger_power_source") != "disconnected")
-        ):
-            self._ac_energy_last_power = None
-            return
-        now = time.monotonic()
-        if self._ac_energy_last_power is not None:
-            elapsed = now - self._ac_energy_last_time
-            continuous = not self._ac_energy_interrupted and self._ac_energy_last_power > 0 and power > 0
-            if elapsed > 0 and (elapsed <= AC_ENERGY_MAX_GAP_SECONDS or continuous):
-                area = (self._ac_energy_last_power + power) / 2 * min(elapsed, AC_ENERGY_MAX_GAP_SECONDS) / 3_600_000
-                self.ac_energy_total = round(self.ac_energy_total + area, 4)
-                self._save_ac_energy()
-        self._ac_energy_last_power = power
-        self._ac_energy_last_time = now
-        self._ac_energy_interrupted = False
-
-    def _save_ac_energy(self) -> None:
-        self._store.save("energy_ac", json.dumps({"total": self.ac_energy_total}).encode())
-
-    def _save_energy(self) -> None:
-        self._store.save(
-            "energy",
-            json.dumps(
-                {
-                    "total": self.energy_total,
-                    "last_session": self._energy_last_session,
-                    "tracking_since": self.energy_tracking_since,
-                }
-            ).encode(),
-        )
 
     def _on_climate_state(self, state: dict[str, Any]) -> None:
         self._remember_capabilities(state)
@@ -800,7 +695,7 @@ class TeslaBLEManager:
 
     def _handle_disconnect(self) -> None:
         self.connected = False
-        self._ac_energy_interrupted = True
+        self._energy.disconnected()
         self._force_refresh_active = False
         self._state_received_at.pop("vehicle_status", None)
         self._poll_policy.begin_probe_window(monotonic_ms(), 0)

@@ -17,9 +17,10 @@ from homeassistant.const import PERCENTAGE, UnitOfElectricCurrent
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .charging import charge_current_setting
 from .const import TeslaBLEConfigEntry
 from .entity import TeslaBLEEntity
-from .manager import TeslaBLEManager, charge_current_setting
+from .manager import TeslaBLEManager
 
 _LOGGER = logging.getLogger(__name__)
 

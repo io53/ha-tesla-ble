@@ -1366,9 +1366,6 @@ async def test_ac_energy_integrates_power_and_survives_reload(hass, sim, monkeyp
     monkeypatch.setattr(manager, "disconnect_delay", 10**9)
     clock = SimpleNamespace(value=1_000_000.0)
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
-    manager.ac_energy_total = 0.0
-    manager._ac_energy_last_power = None
-    manager._ac_energy_last_time = 0.0
     energy_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_charge_energy")
     charging = {"charger_power_w": 2300, "charger_is_ac": True, "charging_state": "Charging"}
     manager._on_charge_state(charging)
@@ -1434,8 +1431,6 @@ async def test_ac_energy_does_not_bridge_unobserved_intervals(hass, sim, monkeyp
     monkeypatch.setattr(manager, "disconnect_delay", 10**9)
     clock = SimpleNamespace(value=1_000_000.0)
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
-    manager.ac_energy_total = 0
-    manager._ac_energy_last_power = None
     state = {"charger_power_w": 11184, "charger_is_ac": True}
     manager._on_charge_state(state)
     clock.value += 60
@@ -2049,10 +2044,11 @@ async def test_repair_deleted_vehicle_key_preserves_credentials_and_energy(hass,
     await settle_until(hass, lambda: manager.paired and manager._vehicle.pending_command_count == 0)
     manager.polling = False
     key = manager._store.load("private_key").rstrip(b"\n\x00")
-    manager.energy_total = 12.5
-    manager.ac_energy_total = 1.25
-    manager._save_energy()
-    manager._save_ac_energy()
+    # Seed both persisted counters with two observations five minutes apart.
+    sample = {"charger_power_w": 15000, "charger_is_ac": True}
+    manager._energy.observe(dict(sample, charge_energy_added=0), 0)
+    manager._energy.observe(dict(sample, charge_energy_added=12.5), 300)
+    assert manager.energy_total == 12.5 and manager.ac_energy_total == 1.25
     sim.set_paired(False)
     await manager._async_disconnect()
     manager._next_vcsec_poll = 0.0

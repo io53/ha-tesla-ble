@@ -31,9 +31,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 import tesla_ble
 
+from .charging import charge_current_setting, charger_power_w
 from .const import ROLE_LABELS, TeslaBLEConfigEntry
 from .entity import TeslaBLEEntity, async_add_supported_entities
-from .manager import TeslaBLEManager, charge_current_setting, charger_power_w
+from .manager import TeslaBLEManager
 
 CHARGING_STATE_OPTIONS = [
     "Unknown",
