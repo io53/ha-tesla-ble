@@ -674,6 +674,14 @@ class TeslaBLEManager:
             )
 
     def _on_charge_state(self, state: dict[str, Any]) -> None:
+        _LOGGER.debug(
+            "Vehicle current reply in amps: charge_current_request=%s, charging_amps=%s, "
+            "charge_current_request_max=%s, charger_actual_current=%s",
+            state.get("charge_current_request"),
+            state.get("charging_amps"),
+            state.get("charge_current_request_max"),
+            state.get("charger_actual_current"),
+        )
         session_energy = state.get("charge_energy_added")
         if isinstance(session_energy, (int, float)) and math.isfinite(session_energy) and session_energy >= 0:
             session_energy = round(session_energy, 2)
@@ -1218,7 +1226,9 @@ class TeslaBLEManager:
 
     async def async_set_charging_amps(self, amps: int) -> None:
         await self.async_command(
-            "Set Charging Amps", lambda cb: self._vehicle.set_charging_amps(amps, cb), required_access="charging"
+            f"Set Charging Amps ({amps} A)",
+            lambda cb: self._vehicle.set_charging_amps(amps, cb),
+            required_access="charging",
         )
 
     async def async_set_charging_limit(self, limit: int) -> None:

@@ -1119,6 +1119,15 @@ async def test_set_ten_amps_with_nine_amps_drawn(hass, sim, monkeypatch, hass_st
     assert manager.charge_state["charging_amps"] == 10
     assert hass.states.get(entity_id).state == "10"
     assert state_of(hass, "sensor", f"{VIN}_sensor_charger_actual_current") == "9"
+    last_command = f"{VIN}_sensor_last_command"
+    assert state_of(hass, "sensor", last_command) == "Set Charging Amps (10 A): ok"
+
+    # A different per-location setting is real telemetry. Keep the acknowledged
+    # request visible without silently sending another command or adding an amp.
+    manager._on_charge_state({**manager.charge_state, "charge_current_request": 9})
+    assert hass.states.get(entity_id).state == "9"
+    assert state_of(hass, "sensor", f"{VIN}_sensor_charge_current_request") == "9"
+    assert state_of(hass, "sensor", last_command) == "Set Charging Amps (10 A): ok"
 
 
 async def test_charging_amps_follow_location_setting(hass, sim, monkeypatch, hass_storage):
